@@ -1,0 +1,284 @@
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import type { FastifyInstance } from 'fastify';
+import { buildServer } from '../../src/infrastructure/http/server.js';
+
+describe('Fastify HTTP API Integration (/api/v1)', () => {
+  let app: FastifyInstance;
+
+  beforeAll(async () => {
+    app = await buildServer({ logger: false });
+    await app.ready();
+  });
+
+  afterAll(async () => {
+    await app.close();
+  });
+
+  it('GET /api/v1/health returns ok status', async () => {
+    const res = await app.inject({
+      method: 'GET',
+      url: '/api/v1/health'
+    });
+
+    expect(res.statusCode).toBe(200);
+    const body = res.json();
+    expect(body.status).toBe('ok');
+    expect(body.service).toBe('cost-layer-engine');
+  });
+
+  it('GET /api/v1/policies returns registered valuation methods', async () => {
+    const res = await app.inject({
+      method: 'GET',
+      url: '/api/v1/policies'
+    });
+
+    expect(res.statusCode).toBe(200);
+    const body = res.json();
+    expect(body.policies).toHaveLength(4);
+    expect(body.policies.map((p: { method: string }) => p.method)).toEqual([
+      'FIFO',
+      'LIFO',
+      'FEFO',
+      'WEIGHTED_AVERAGE'
+    ]);
+  });
+
+  it('serves OpenAPI spec at /docs/json', async () => {
+    const res = await app.inject({
+      method: 'GET',
+      url: '/docs/json'
+    });
+
+    expect(res.statusCode).toBe(200);
+    const spec = res.json();
+    expect(spec.info.title).toBe('Cost Layer Engine API');
+  });
+
+  it('POST /api/v1/valuations/calculate calculates deterministic FIFO ledger', async () => {
+    const payload = {
+      policy: {
+        policyId: 'http-fifo',
+        method: 'FIFO',
+        currency: 'USD',
+        roundingMode: 'HALF_EVEN'
+      },
+      openingLayers: [],
+      events: [
+        {
+          eventId: 'e1',
+          type: 'RECEIPT',
+          tenantId: 't-http',
+          sku: 'SKU-A',
+          occurredAt: '2026-02-01T12:00:00.000Z',
+          timezone: 'America/Chicago',
+          quantity: 10,
+          unit: 'EA',
+          unitCostMinorUnits: 1000
+        },
+        {
+          eventId: 'e2',
+          type: 'ISSUE',
+          tenantId: 't-http',
+          sku: 'SKU-A',
+          occurredAt: '2026-02-02T12:00:00.000Z',
+          timezone: 'America/Chicago',
+          quantity: 4,
+          unit: 'EA'
+        }
+      ]
+    };
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/valuations/calculate',
+      payload
+    });
+
+    expect(res.statusCode).toBe(200);
+    const ledger = res.json();
+    expect(ledger.statementId).toMatch(/^[a-f0-9]{64}$/);
+    expect(ledger.totals.totalCogsMinorUnits).toBe(4000);
+    expect(ledger.totals.totalEndingValueMinorUnits).toBe(6000);
+    expect(ledger.auditTrail.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('POST /api/v1/valuations/batch evaluates multiple independent requests', async () => {
+    const events = [
+      {
+        eventId: 'r1',
+        type: 'RECEIPT',
+        tenantId: 't1',
+        sku: 'X',
+        occurredAt: '2026-01-01T00:00:00.000Z',
+        timezone: 'UTC',
+        quantity: 5,
+        unit: 'EA',
+        unitCostMinorUnits: 100
+      },
+      {
+        eventId: 'r2',
+        type: 'RECEIPT',
+        tenantId: 't1',
+        sku: 'X',
+        occurredAt: '2026-01-02T00:00:00.000Z',
+        timezone: 'UTC',
+        quantity: 5,
+        unit: 'EA',
+        unitCostMinorUnits: 200
+      },
+      {
+        eventId: 'i1',
+        type: 'ISSUE',
+        tenantId: 't1',
+        sku: 'X',
+        occurredAt: '2026-01-03T00:00:00.000Z',
+        timezone: 'UTC',
+        quantity: 5,
+        unit: 'EA'
+      }
+    ];
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/valuations/batch',
+      payload: {
+        requests: [
+          {
+            policy: { policyId: 'b-fifo', method: 'FIFO', currency: 'USD', roundingMode: 'HALF_EVEN' },
+            openingLayers: [],
+            events
+          },
+          {
+            policy: { policyId: 'b-lifo', method: 'LIFO', currency: 'USD', roundingMode: 'HALF_EVEN' },
+            openingLayers: [],
+            events
+          }
+        ]
+      }
+    });
+
+    expect(res.statusCode).toBe(200);
+    const body = res.json();
+    expect(body.results).toHaveLength(2);
+    expect(body.results[0].ledger.totals.totalCogsMinorUnits).toBe(500);
+    expect(body.results[1].ledger.totals.totalCogsMinorUnits).toBe(1000);
+  });
+
+  it('POST /api/v1/valuations/diff computes policy-change delta', async () => {
+    const events = [
+      {
+        eventId: 'r1',
+        type: 'RECEIPT',
+        tenantId: 't1',
+        sku: 'X',
+        occurredAt: '2026-01-01T00:00:00.000Z',
+        timezone: 'UTC',
+        quantity: 10,
+        unit: 'EA',
+        unitCostMinorUnits: 1000
+      },
+      {
+        eventId: 'r2',
+        type: 'RECEIPT',
+        tenantId: 't1',
+        sku: 'X',
+        occurredAt: '2026-01-02T00:00:00.000Z',
+        timezone: 'UTC',
+        quantity: 10,
+        unit: 'EA',
+        unitCostMinorUnits: 2000
+      },
+      {
+        eventId: 'i1',
+        type: 'ISSUE',
+        tenantId: 't1',
+        sku: 'X',
+        occurredAt: '2026-01-03T00:00:00.000Z',
+        timezone: 'UTC',
+        quantity: 10,
+        unit: 'EA'
+      }
+    ];
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/valuations/diff',
+      payload: {
+        baseline: {
+          policy: { policyId: 'p1', method: 'FIFO', currency: 'USD', roundingMode: 'HALF_EVEN' },
+          openingLayers: [],
+          events
+        },
+        revised: {
+          policy: { policyId: 'p2', method: 'LIFO', currency: 'USD', roundingMode: 'HALF_EVEN' },
+          openingLayers: [],
+          events
+        }
+      }
+    });
+
+    expect(res.statusCode).toBe(200);
+    const diff = res.json();
+    expect(diff.policyChanged).toBe(true);
+    expect(diff.cogsDeltaMinorUnits).toBe(10000);
+    expect(diff.endingValueDeltaMinorUnits).toBe(-10000);
+  });
+
+  it('returns 400 RFC 7807 Problem Details on schema validation error', async () => {
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/valuations/calculate',
+      payload: {
+        policy: {
+          policyId: 'bad',
+          method: 'INVALID_METHOD',
+          currency: 'US',
+          roundingMode: 'HALF_EVEN'
+        },
+        events: []
+      }
+    });
+
+    expect(res.statusCode).toBe(400);
+    expect(res.headers['content-type']).toContain('application/problem+json');
+    const body = res.json();
+    expect(body.status).toBe(400);
+    expect(body.code).toBe('VALIDATION_ERROR');
+    expect(Array.isArray(body.errors)).toBe(true);
+  });
+
+  it('returns 422 RFC 7807 Problem Details on insufficient stock domain error', async () => {
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/valuations/calculate',
+      payload: {
+        policy: {
+          policyId: 'fifo-strict',
+          method: 'FIFO',
+          currency: 'USD',
+          roundingMode: 'HALF_EVEN'
+        },
+        openingLayers: [],
+        events: [
+          {
+            eventId: 'i-short',
+            type: 'ISSUE',
+            tenantId: 't1',
+            sku: 'EMPTY-SKU',
+            occurredAt: '2026-01-01T00:00:00.000Z',
+            timezone: 'UTC',
+            quantity: 5,
+            unit: 'EA'
+          }
+        ]
+      }
+    });
+
+    expect(res.statusCode).toBe(422);
+    expect(res.headers['content-type']).toContain('application/problem+json');
+    const body = res.json();
+    expect(body.status).toBe(422);
+    expect(body.code).toBe('INSUFFICIENT_STOCK');
+    expect(body.details.sku).toBe('EMPTY-SKU');
+  });
+});

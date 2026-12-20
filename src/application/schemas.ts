@@ -1,0 +1,155 @@
+import { z } from 'zod';
+
+const utcTimestampSchema = z
+  .string()
+  .regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/, 'Must be ISO-8601 UTC timestamp ending with Z');
+
+const decimalInputSchema = z.union([z.number().finite(), z.string().min(1)]);
+
+const currencySchema = z
+  .string()
+  .trim()
+  .length(3, 'Currency must be a 3-letter ISO-4217 code')
+  .transform((val) => val.toUpperCase());
+
+export const ValuationMethodSchema = z.enum(['FIFO', 'LIFO', 'FEFO', 'WEIGHTED_AVERAGE']);
+
+export const RoundingModeSchema = z.enum(['HALF_EVEN', 'HALF_UP']);
+
+export const ReturnRestockStrategySchema = z.enum(['RETURN_TO_LAYER', 'NEW_LAYER']);
+
+export const FefoMissingExpiryBehaviorSchema = z.enum(['LAST', 'FIRST', 'REJECT']);
+
+export const SkuUnitConfigSchema = z.object({
+  baseUnit: z.string().trim().min(1),
+  conversions: z.record(z.string().min(1), decimalInputSchema)
+});
+
+export const ValuationPolicyConfigSchema = z.object({
+  policyId: z.string().trim().min(1),
+  method: ValuationMethodSchema,
+  currency: currencySchema,
+  roundingMode: RoundingModeSchema,
+  returnRestockStrategy: ReturnRestockStrategySchema.optional(),
+  allowNegativeInventory: z.boolean().optional(),
+  fefoMissingExpiryBehavior: FefoMissingExpiryBehaviorSchema.optional(),
+  defaultBaseUnit: z.string().trim().min(1).optional(),
+  uomConversions: z.record(z.string().min(1), SkuUnitConfigSchema).optional()
+});
+
+export const CostLayerMetadataSchema = z.object({
+  lotNumber: z.string().nullable().optional(),
+  serialNumber: z.string().nullable().optional(),
+  receiptReference: z.string().nullable().optional(),
+  expiresAt: utcTimestampSchema.nullable().optional()
+});
+
+export const CostLayerSnapshotSchema = z.object({
+  layerId: z.string().trim().min(1),
+  tenantId: z.string().trim().min(1),
+  sku: z.string().trim().min(1),
+  receivedAt: utcTimestampSchema,
+  timezone: z.string().trim().min(1),
+  originalQuantity: z.string().min(1),
+  remainingQuantity: z.string().min(1),
+  baseUnit: z.string().trim().min(1),
+  unitCostMinorUnits: z.number().int().nonnegative(),
+  remainingValueMinorUnits: z.number().int().nonnegative(),
+  currency: currencySchema,
+  metadata: CostLayerMetadataSchema.default({})
+});
+
+const BaseMovementEventSchema = z.object({
+  eventId: z.string().trim().min(1),
+  tenantId: z.string().trim().min(1),
+  sku: z.string().trim().min(1),
+  occurredAt: utcTimestampSchema,
+  timezone: z.string().trim().min(1),
+  referenceId: z.string().optional()
+});
+
+export const ReceiptMovementEventSchema = BaseMovementEventSchema.extend({
+  type: z.literal('RECEIPT'),
+  quantity: decimalInputSchema,
+  unit: z.string().trim().min(1),
+  unitCostMinorUnits: z.number().int().nonnegative(),
+  totalCostMinorUnits: z.number().int().nonnegative().optional(),
+  layerId: z.string().trim().min(1).optional(),
+  lotNumber: z.string().nullable().optional(),
+  serialNumber: z.string().nullable().optional(),
+  expiresAt: utcTimestampSchema.nullable().optional()
+});
+
+export const IssueMovementEventSchema = BaseMovementEventSchema.extend({
+  type: z.literal('ISSUE'),
+  quantity: decimalInputSchema,
+  unit: z.string().trim().min(1)
+});
+
+export const ReturnMovementEventSchema = BaseMovementEventSchema.extend({
+  type: z.literal('RETURN'),
+  quantity: decimalInputSchema,
+  unit: z.string().trim().min(1),
+  targetLayerId: z.string().trim().min(1).optional(),
+  unitCostMinorUnits: z.number().int().nonnegative().optional(),
+  layerId: z.string().trim().min(1).optional(),
+  lotNumber: z.string().nullable().optional(),
+  serialNumber: z.string().nullable().optional(),
+  expiresAt: utcTimestampSchema.nullable().optional()
+});
+
+export const AdjustmentMovementEventSchema = BaseMovementEventSchema.extend({
+  type: z.literal('ADJUSTMENT'),
+  quantityDelta: decimalInputSchema,
+  unit: z.string().trim().min(1),
+  unitCostMinorUnits: z.number().int().nonnegative().optional(),
+  reason: z.string().optional(),
+  layerId: z.string().trim().min(1).optional(),
+  lotNumber: z.string().nullable().optional(),
+  expiresAt: utcTimestampSchema.nullable().optional()
+});
+
+export const KitComponentSpecSchema = z.object({
+  sku: z.string().trim().min(1),
+  quantity: decimalInputSchema,
+  unit: z.string().trim().min(1)
+});
+
+export const KitBuildMovementEventSchema = BaseMovementEventSchema.extend({
+  type: z.literal('KIT_BUILD'),
+  quantity: decimalInputSchema,
+  unit: z.string().trim().min(1),
+  components: z.array(KitComponentSpecSchema).min(1),
+  assemblyOverheadMinorUnits: z.number().int().nonnegative().optional(),
+  layerId: z.string().trim().min(1).optional(),
+  lotNumber: z.string().nullable().optional(),
+  expiresAt: utcTimestampSchema.nullable().optional()
+});
+
+export const MovementEventSchema = z.discriminatedUnion('type', [
+  ReceiptMovementEventSchema,
+  IssueMovementEventSchema,
+  ReturnMovementEventSchema,
+  AdjustmentMovementEventSchema,
+  KitBuildMovementEventSchema
+]);
+
+export const CalculateValuationRequestSchema = z.object({
+  correlationId: z.string().trim().min(1).optional(),
+  policy: ValuationPolicyConfigSchema,
+  openingLayers: z.array(CostLayerSnapshotSchema).default([]),
+  events: z.array(MovementEventSchema)
+});
+
+export const BatchValuationRequestSchema = z.object({
+  requests: z.array(CalculateValuationRequestSchema).min(1).max(100)
+});
+
+export const DiffValuationRequestSchema = z.object({
+  baseline: CalculateValuationRequestSchema,
+  revised: CalculateValuationRequestSchema
+});
+
+export type CalculateValuationRequest = z.infer<typeof CalculateValuationRequestSchema>;
+export type BatchValuationRequest = z.infer<typeof BatchValuationRequestSchema>;
+export type DiffValuationRequest = z.infer<typeof DiffValuationRequestSchema>;

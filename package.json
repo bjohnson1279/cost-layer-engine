@@ -1,0 +1,58 @@
+{
+  "name": "cost-layer-engine",
+  "version": "1.0.0",
+  "description": "Pure, deterministic, stateless DDD cost-layer inventory valuation engine (FIFO, LIFO, FEFO, Weighted Average) with Fastify HTTP API.",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./http": {
+      "types": "./dist/infrastructure/http/server.d.ts",
+      "import": "./dist/infrastructure/http/server.js"
+    }
+  },
+  "files": [
+    "dist",
+    "ACCOUNTING_NOTES.md",
+    "README.md"
+  ],
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "build": "tsc -p tsconfig.build.json",
+    "start": "node dist/infrastructure/http/main.js"
+  },
+  "keywords": [
+    "inventory",
+    "valuation",
+    "fifo",
+    "lifo",
+    "fefo",
+    "weighted-average",
+    "cost-layer",
+    "ddd",
+    "cogs",
+    "fastify"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "@fastify/swagger": "^9.4.2",
+    "@fastify/swagger-ui": "^5.2.2",
+    "decimal.js": "^10.5.0",
+    "fastify": "^5.2.1",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.4",
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.6"
+  }
+}

@@ -1,0 +1,129 @@
+import { Decimal } from 'decimal.js';
+import { DomainInvariantError } from '../errors.js';
+import type {
+  KitBuildMovementEvent,
+  KitComponentValuation
+} from '../types.js';
+import { CostLayer } from '../value-objects/CostLayer.js';
+import { Money } from '../value-objects/Money.js';
+import { ValuationPolicyConfig } from '../value-objects/ValuationPolicyConfig.js';
+import { LayerAllocator } from './LayerAllocator.js';
+
+export interface KitBuildExecutionResult {
+  readonly kitLayer: CostLayer;
+  readonly componentValuations: readonly KitComponentValuation[];
+  readonly updatedComponentLayers: ReadonlyMap<string, readonly CostLayer[]>;
+  readonly depletedComponentArchive: ReadonlyMap<string, readonly CostLayer[]>;
+  readonly totalBuildValueMinorUnits: number;
+}
+
+export class KitValuationService {
+  private readonly allocator: LayerAllocator;
+
+  constructor(allocator: LayerAllocator = new LayerAllocator()) {
+    this.allocator = allocator;
+  }
+
+  public buildKit(
+    event: KitBuildMovementEvent,
+    occurredAtUtc: string,
+    getActiveLayers: (tenantId: string, sku: string) => readonly CostLayer[],
+    policy: ValuationPolicyConfig
+  ): KitBuildExecutionResult {
+    if (!event.components || event.components.length === 0) {
+      throw new DomainInvariantError(
+        'EMPTY_KIT_COMPONENTS',
+        `KIT_BUILD event "${event.eventId}" must specify at least one component`
+      );
+    }
+
+    const kitQuantity = policy.normalizeQuantity(event.sku, event.quantity, event.unit);
+    if (kitQuantity.isZero()) {
+      throw new DomainInvariantError(
+        'ZERO_KIT_QUANTITY',
+        `KIT_BUILD event "${event.eventId}" quantity must be greater than zero`
+      );
+    }
+
+    const overhead = event.assemblyOverheadMinorUnits ?? 0;
+    if (!Number.isSafeInteger(overhead) || overhead < 0) {
+      throw new DomainInvariantError(
+        'INVALID_ASSEMBLY_OVERHEAD',
+        `KIT_BUILD event "${event.eventId}" assemblyOverheadMinorUnits must be a non-negative safe integer`
+      );
+    }
+
+    const updatedComponentLayers = new Map<string, readonly CostLayer[]>();
+    const depletedComponentArchive = new Map<string, readonly CostLayer[]>();
+    const componentValuations: KitComponentValuation[] = [];
+    let componentCostTotal = 0;
+
+    for (const component of event.components) {
+      const compQty = policy.normalizeQuantity(component.sku, component.quantity, component.unit);
+      if (compQty.isZero()) {
+        throw new DomainInvariantError(
+          'ZERO_COMPONENT_QUANTITY',
+          `Component "${component.sku}" in KIT_BUILD "${event.eventId}" must have positive quantity`
+        );
+      }
+
+      const currentLayers =
+        updatedComponentLayers.get(component.sku) ?? getActiveLayers(event.tenantId, component.sku);
+
+      const allocation = this.allocator.allocate(currentLayers, compQty, policy, {
+        tenantId: event.tenantId,
+        sku: component.sku,
+        occurredAtUtc,
+        timezone: event.timezone
+      });
+
+      updatedComponentLayers.set(component.sku, allocation.updatedLayers);
+      const prevArchive = depletedComponentArchive.get(component.sku) ?? [];
+      depletedComponentArchive.set(component.sku, [...prevArchive, ...allocation.depletedArchive]);
+
+      componentCostTotal += allocation.totalCostMinorUnits;
+      componentValuations.push({
+        componentSku: component.sku,
+        quantityConsumed: compQty.baseValueString,
+        baseUnit: compQty.baseUnit,
+        totalCostMinorUnits: allocation.totalCostMinorUnits,
+        depletions: allocation.depletions
+      });
+    }
+
+    const totalBuildValueMinorUnits = componentCostTotal + overhead;
+    const unitCostMinorUnits = Money.roundDecimalToMinorUnits(
+      new Decimal(totalBuildValueMinorUnits).div(kitQuantity.baseValue),
+      policy.roundingMode
+    );
+
+    const layerId = event.layerId?.trim() || `KIT-${event.eventId}`;
+    const kitLayer = CostLayer.create({
+      layerId,
+      tenantId: event.tenantId,
+      sku: event.sku,
+      receivedAt: occurredAtUtc,
+      timezone: event.timezone,
+      originalQuantity: kitQuantity.baseValueString,
+      remainingQuantity: kitQuantity.baseValueString,
+      baseUnit: kitQuantity.baseUnit,
+      unitCostMinorUnits,
+      remainingValueMinorUnits: totalBuildValueMinorUnits,
+      currency: policy.currency,
+      metadata: {
+        lotNumber: event.lotNumber ?? null,
+        serialNumber: null,
+        receiptReference: event.referenceId ?? event.eventId,
+        expiresAt: event.expiresAt ?? null
+      }
+    });
+
+    return {
+      kitLayer,
+      componentValuations,
+      updatedComponentLayers,
+      depletedComponentArchive,
+      totalBuildValueMinorUnits
+    };
+  }
+}
