@@ -70,4 +70,58 @@ const ledger = calculateValuation({
 - `POST /api/v1/valuations/diff`
 - `GET /docs` (Swagger UI) & `GET /docs/json` (OpenAPI 3.1)
 
+## MCP Server (Read-Only)
+
+Build and launch the stateless `stdio` MCP server:
+
+```bash
+npm run build
+npm run mcp
+```
+
+Exposed read-only tools (`readOnlyHint: true`, `destructiveHint: false`):
+- `list_valuation_policies`
+- `simulate_cost_layer_valuation`
+- `simulate_kit_cogs`
+- `diff_valuation_scenarios`
+
+### Client Configuration Examples
+
+**VS Code (`.vscode/mcp.json`)**:
+```json
+{
+  "servers": {
+    "cost-layer-engine": {
+      "type": "stdio",
+      "command": "node",
+      "args": ["dist/infrastructure/mcp/server.js"]
+    }
+  }
+}
+```
+
+**Claude Code (`~/.claude.json` or `.mcp.json`)**:
+```json
+{
+  "mcpServers": {
+    "cost-layer-engine": {
+      "command": "node",
+      "args": ["/absolute/path/to/cost-layer-engine/dist/infrastructure/mcp/server.js"]
+    }
+  }
+}
+```
+
+**Gemini CLI (`~/.gemini/settings.json`)**:
+```json
+{
+  "mcpServers": {
+    "cost-layer-engine": {
+      "command": "node",
+      "args": ["/absolute/path/to/cost-layer-engine/dist/infrastructure/mcp/server.js"]
+    }
+  }
+}
+```
+
 See [ACCOUNTING_NOTES.md](./ACCOUNTING_NOTES.md) for accounting disclaimers and precision details.

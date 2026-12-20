@@ -467,6 +467,7 @@ describe('ValuationEngine Domain Behavior', () => {
     expect(files.length).toBeGreaterThan(0);
 
     const forbiddenPatterns = [
+      /from\s+['"]@modelcontextprotocol/,
       /from\s+['"]fastify/,
       /from\s+['"]@fastify/,
       /from\s+['"]node:fs/,

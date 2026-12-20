@@ -4,7 +4,13 @@ const utcTimestampSchema = z
   .string()
   .regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/, 'Must be ISO-8601 UTC timestamp ending with Z');
 
-const decimalInputSchema = z.union([z.number().finite(), z.string().min(1)]);
+const decimalInputSchema = z.union([
+  z.number().finite(),
+  z
+    .string()
+    .trim()
+    .regex(/^-?\d+(?:\.\d+)?$/, 'Must be a valid finite decimal number')
+]);
 
 const currencySchema = z
   .string()

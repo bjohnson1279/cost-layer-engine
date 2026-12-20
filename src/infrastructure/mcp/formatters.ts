@@ -1,0 +1,243 @@
+import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
+import { ZodError } from 'zod';
+import { DomainError } from '../../domain/errors.js';
+import type { PolicyDescriptor } from '../../domain/services/PolicyRegistry.js';
+import type {
+  AuditEntrySnapshot,
+  KitComponentValuation,
+  LayerDepletionRecord,
+  ValuationDiffResult,
+  ValuationLedger
+} from '../../domain/types.js';
+
+export interface LayerDeltaSummary extends LayerDepletionRecord {
+  readonly eventId: string;
+  readonly tenantId: string;
+  readonly sku: string;
+}
+
+export interface PolicyDecisionDiffSummary {
+  readonly policyChanged: boolean;
+  readonly baselineMethod: string;
+  readonly revisedMethod: string;
+}
+
+export class McpBatchLimitError extends Error {
+  public readonly code = 'BATCH_LIMIT_EXCEEDED';
+  public readonly details: Readonly<Record<string, unknown>>;
+
+  constructor(message: string, details: Readonly<Record<string, unknown>>) {
+    super(message);
+    this.name = 'McpBatchLimitError';
+    this.details = details;
+  }
+}
+
+export function formatPolicyCatalogResult(
+  policies: readonly PolicyDescriptor[]
+): CallToolResult {
+  const structuredContent: Record<string, unknown> = {
+    policies: policies.map((p) => ({ ...p })),
+    roundingModes: ['HALF_EVEN', 'HALF_UP'],
+    returnRestockStrategies: ['RETURN_TO_LAYER', 'NEW_LAYER'],
+    fefoMissingExpiryBehaviors: ['LAST', 'FIRST', 'REJECT']
+  };
+
+  const methodList = policies.map((p) => `${p.method} (${p.name})`).join(', ');
+  const summary = `Supported valuation policies: ${methodList}. Rounding modes: HALF_EVEN, HALF_UP.`;
+
+  return {
+    content: [{ type: 'text', text: summary }],
+    structuredContent
+  };
+}
+
+function extractLayerDeltas(ledger: ValuationLedger): readonly LayerDeltaSummary[] {
+  const deltas: LayerDeltaSummary[] = [];
+  for (const item of ledger.lineItems) {
+    for (const dep of item.depletions) {
+      deltas.push({
+        eventId: item.eventId,
+        tenantId: item.tenantId,
+        sku: item.sku,
+        ...dep
+      });
+    }
+    if (item.kitComponents) {
+      for (const comp of item.kitComponents) {
+        for (const dep of comp.depletions) {
+          deltas.push({
+            eventId: item.eventId,
+            tenantId: item.tenantId,
+            sku: comp.componentSku,
+            ...dep
+          });
+        }
+      }
+    }
+  }
+  return deltas;
+}
+
+export function formatValuationLedgerResult(ledger: ValuationLedger): CallToolResult {
+  const layerDeltas = extractLayerDeltas(ledger);
+  const structuredContent: Record<string, unknown> = {
+    statementId: ledger.statementId,
+    correlationId: ledger.correlationId,
+    currency: ledger.currency,
+    policy: ledger.policy,
+    cogsMinor: ledger.totals.totalCogsMinorUnits,
+    endingInventoryMinor: ledger.totals.totalEndingValueMinorUnits,
+    totals: ledger.totals,
+    endingBalances: ledger.endingBalances,
+    layerDeltas,
+    policyDecisionDiff: null,
+    auditEntries: ledger.auditTrail as readonly AuditEntrySnapshot[]
+  };
+
+  const summary =
+    `Valuation (${ledger.policy.method}/${ledger.currency}) completed. ` +
+    `COGS=${ledger.totals.totalCogsMinorUnits} minor units, ` +
+    `EndingInventory=${ledger.totals.totalEndingValueMinorUnits} minor units, ` +
+    `LayerDeltas=${layerDeltas.length}, StatementId=${ledger.statementId.slice(0, 12)}.`;
+
+  return {
+    content: [{ type: 'text', text: summary }],
+    structuredContent
+  };
+}
+
+export function formatKitCogsResult(
+  ledger: ValuationLedger,
+  kitBuildEventId: string
+): CallToolResult {
+  const layerDeltas = extractLayerDeltas(ledger);
+  const kitLine = ledger.lineItems.find((item) => item.eventId === kitBuildEventId);
+  const componentRollups: readonly KitComponentValuation[] = kitLine?.kitComponents ?? [];
+  const kitBuildValueMinor = kitLine?.receiptValueMinorUnits ?? 0;
+
+  const structuredContent: Record<string, unknown> = {
+    statementId: ledger.statementId,
+    correlationId: ledger.correlationId,
+    currency: ledger.currency,
+    kitSku: kitLine?.sku ?? null,
+    kitLayerId: kitLine?.createdLayerId ?? null,
+    kitBuildValueMinor,
+    cogsMinor: ledger.totals.totalCogsMinorUnits,
+    endingInventoryMinor: ledger.totals.totalEndingValueMinorUnits,
+    componentRollups,
+    layerDeltas,
+    policyDecisionDiff: null,
+    auditEntries: ledger.auditTrail as readonly AuditEntrySnapshot[]
+  };
+
+  const summary =
+    `Kit COGS simulation (${ledger.policy.method}/${ledger.currency}) for ${kitLine?.sku ?? 'kit'}: ` +
+    `BuildValue=${kitBuildValueMinor} minor units across ${componentRollups.length} component(s), ` +
+    `IssuedCOGS=${ledger.totals.totalCogsMinorUnits} minor units, ` +
+    `EndingInventory=${ledger.totals.totalEndingValueMinorUnits} minor units.`;
+
+  return {
+    content: [{ type: 'text', text: summary }],
+    structuredContent
+  };
+}
+
+export function formatValuationDiffResult(diff: ValuationDiffResult): CallToolResult {
+  const policyDecisionDiff: PolicyDecisionDiffSummary = {
+    policyChanged: diff.policyChanged,
+    baselineMethod: diff.baselineMethod,
+    revisedMethod: diff.revisedMethod
+  };
+
+  const structuredContent: Record<string, unknown> = {
+    diffId: diff.diffId,
+    statementId: diff.revisedStatementId,
+    baselineStatementId: diff.baselineStatementId,
+    revisedStatementId: diff.revisedStatementId,
+    correlationId: diff.diffId,
+    currency: diff.currency,
+    cogsMinor: diff.cogsDeltaMinorUnits,
+    endingInventoryMinor: diff.endingValueDeltaMinorUnits,
+    layerDeltas: [],
+    policyDecisionDiff,
+    skuDiffs: diff.skuDiffs,
+    eventDiffs: diff.eventDiffs,
+    auditEntries: diff.auditTrail
+  };
+
+  const summary =
+    `Valuation diff (${diff.baselineMethod} -> ${diff.revisedMethod}, ${diff.currency}): ` +
+    `COGSDelta=${diff.cogsDeltaMinorUnits} minor units, ` +
+    `EndingInventoryDelta=${diff.endingValueDeltaMinorUnits} minor units, ` +
+    `PolicyChanged=${diff.policyChanged}, DiffId=${diff.diffId.slice(0, 12)}.`;
+
+  return {
+    content: [{ type: 'text', text: summary }],
+    structuredContent
+  };
+}
+
+export function formatToolError(error: unknown): CallToolResult {
+  if (error instanceof ZodError) {
+    const payload = {
+      error: {
+        code: 'VALIDATION_ERROR',
+        message: 'Tool input failed schema validation',
+        issues: error.issues.map((issue) => ({
+          path: issue.path.join('.'),
+          code: issue.code,
+          message: issue.message
+        }))
+      }
+    };
+    return {
+      isError: true,
+      content: [{ type: 'text', text: JSON.stringify(payload) }]
+    };
+  }
+
+  if (error instanceof McpBatchLimitError) {
+    const payload = {
+      error: {
+        code: error.code,
+        message: error.message,
+        details: error.details
+      }
+    };
+    return {
+      isError: true,
+      content: [{ type: 'text', text: JSON.stringify(payload) }]
+    };
+  }
+
+  if (error instanceof DomainError) {
+    const payload = {
+      error: {
+        code: error.code,
+        message: error.message,
+        details: error.details ?? {}
+      }
+    };
+    return {
+      isError: true,
+      content: [{ type: 'text', text: JSON.stringify(payload) }]
+    };
+  }
+
+  const message = error instanceof Error ? error.message : 'Unexpected MCP tool error';
+  return {
+    isError: true,
+    content: [
+      {
+        type: 'text',
+        text: JSON.stringify({
+          error: {
+            code: 'INTERNAL_ERROR',
+            message
+          }
+        })
+      }
+    ]
+  };
+}
