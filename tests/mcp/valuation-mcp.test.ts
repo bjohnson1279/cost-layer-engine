@@ -1,8 +1,28 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { createMcpServer } from '../../src/infrastructure/mcp/index.js';
-import { calculateValuation, diffValuations, type MovementEvent } from '../../src/index.js';
+import {
+  calculateValuation,
+  diffValuations,
+  type CostLayerSnapshot,
+  type MovementEvent
+} from '../../src/index.js';
+
+interface SkuWidgetFixture {
+  tenantId: string;
+  sku: string;
+  currency: string;
+  timezone: string;
+  openingLayers: CostLayerSnapshot[];
+  events: MovementEvent[];
+}
+
+const skuWidget01Fixture: SkuWidgetFixture = JSON.parse(
+  readFileSync(resolve(process.cwd(), 'tests/fixtures/sku-widget-01.json'), 'utf8')
+);
 
 describe('Cost Layer Engine MCP Server (in-memory transport)', () => {
   let client: Client;
@@ -358,7 +378,7 @@ describe('Cost Layer Engine MCP Server (in-memory transport)', () => {
     expect(structured.revisedStatementId).toBe(directDiff.revisedStatementId);
     expect(structured.cogsMinor).toBe(10000);
     expect(structured.endingInventoryMinor).toBe(-10000);
-    expect(structured.policyDecisionDiff).toEqual({
+    expect(structured.policyDecisionDiff).toMatchObject({
       policyChanged: true,
       baselineMethod: 'FIFO',
       revisedMethod: 'LIFO'
@@ -452,5 +472,352 @@ describe('Cost Layer Engine MCP Server (in-memory transport)', () => {
     expect(oversizedRes.isError).toBe(true);
     const oversizedText = (oversizedRes.content as Array<{ text: string }>)[0]?.text ?? '';
     expect(oversizedText).toContain('BATCH_LIMIT_EXCEEDED');
+  });
+
+  describe('SKU-WIDGET-01 Scenarios', () => {
+    it('simulate_cost_layer_valuation with FIFO matches exact COGS (7000), layer balances (3/5/5 = 13 EA), and audit traces', async () => {
+      const res = await client.callTool({
+        name: 'simulate_cost_layer_valuation',
+        arguments: {
+          policy: {
+            policyId: 'widget-fifo',
+            method: 'FIFO',
+            currency: skuWidget01Fixture.currency,
+            roundingMode: 'HALF_EVEN'
+          },
+          openingLayers: skuWidget01Fixture.openingLayers,
+          events: skuWidget01Fixture.events
+        }
+      });
+
+      expect(res.isError).not.toBe(true);
+      const structured = res.structuredContent as {
+        statementId: string;
+        correlationId: string;
+        cogsMinor: number;
+        endingInventoryMinor: number;
+        endingBalances: Array<{
+          sku: string;
+          quantityOnHand: string;
+          layers: Array<{ layerId: string; remainingQuantity: string }>;
+        }>;
+        auditEntries: Array<{ action: string; layerId: string | null }>;
+      };
+
+      expect(structured.cogsMinor).toBe(7000);
+      expect(structured.endingInventoryMinor).toBe(19000);
+
+      const balance = structured.endingBalances.find((b) => b.sku === 'SKU-WIDGET-01');
+      expect(balance?.quantityOnHand).toBe('13');
+
+      const remainingByLayer = Object.fromEntries(
+        (balance?.layers ?? []).map((l) => [l.layerId, l.remainingQuantity])
+      );
+      expect(remainingByLayer).toEqual({
+        'lot-2026-11-01': '3',
+        'lot-2026-11-15': '5',
+        'mov-01': '5'
+      });
+
+      expect(structured.auditEntries.length).toBeGreaterThanOrEqual(4);
+      expect(structured.auditEntries.some((a) => a.action === 'LAYER_PARTIAL_DEPLETION')).toBe(true);
+    });
+
+    it('simulate_cost_layer_valuation with LIFO matches exact COGS (11800) and layer balances (10/3/0 = 13 EA)', async () => {
+      const res = await client.callTool({
+        name: 'simulate_cost_layer_valuation',
+        arguments: {
+          policy: {
+            policyId: 'widget-lifo',
+            method: 'LIFO',
+            currency: skuWidget01Fixture.currency,
+            roundingMode: 'HALF_EVEN'
+          },
+          openingLayers: skuWidget01Fixture.openingLayers,
+          events: skuWidget01Fixture.events
+        }
+      });
+
+      expect(res.isError).not.toBe(true);
+      const structured = res.structuredContent as {
+        cogsMinor: number;
+        endingInventoryMinor: number;
+        endingBalances: Array<{
+          sku: string;
+          quantityOnHand: string;
+          layers: Array<{ layerId: string; remainingQuantity: string }>;
+        }>;
+        layerDeltas: Array<{ layerId: string; quantityDepleted: string; remainingQuantityAfter: string }>;
+      };
+
+      expect(structured.cogsMinor).toBe(11800); // 5 * 1800 + 2 * 1400
+      expect(structured.endingInventoryMinor).toBe(14200); // 10 * 1000 + 3 * 1400
+
+      const balance = structured.endingBalances.find((b) => b.sku === 'SKU-WIDGET-01');
+      expect(balance?.quantityOnHand).toBe('13');
+
+      const remainingByLayer = Object.fromEntries(
+        (balance?.layers ?? []).map((l) => [l.layerId, l.remainingQuantity])
+      );
+      expect(remainingByLayer).toEqual({
+        'lot-2026-11-01': '10',
+        'lot-2026-11-15': '3'
+      });
+      // mov-01 fully depleted to 0
+      const mov01Depletion = structured.layerDeltas.find((d) => d.layerId === 'mov-01');
+      expect(mov01Depletion?.quantityDepleted).toBe('5');
+      expect(mov01Depletion?.remainingQuantityAfter).toBe('0');
+    });
+
+    it('diff_valuation_scenarios compares FIFO vs LIFO on SKU-WIDGET-01 with includeAuditDiff: true', async () => {
+      const res = await client.callTool({
+        name: 'diff_valuation_scenarios',
+        arguments: {
+          includeAuditDiff: true,
+          baseline: {
+            policy: {
+              policyId: 'widget-fifo',
+              method: 'FIFO',
+              currency: skuWidget01Fixture.currency,
+              roundingMode: 'HALF_EVEN'
+            },
+            openingLayers: skuWidget01Fixture.openingLayers,
+            events: skuWidget01Fixture.events
+          },
+          revised: {
+            policy: {
+              policyId: 'widget-lifo',
+              method: 'LIFO',
+              currency: skuWidget01Fixture.currency,
+              roundingMode: 'HALF_EVEN'
+            },
+            openingLayers: skuWidget01Fixture.openingLayers,
+            events: skuWidget01Fixture.events
+          }
+        }
+      });
+
+      expect(res.isError).not.toBe(true);
+      const structured = res.structuredContent as {
+        cogsDeltaMinor: number;
+        endingInventoryDeltaMinor: number;
+        skuDiffs: Array<{
+          sku: string;
+          baselineEndingQuantity: string;
+          revisedEndingQuantity: string;
+          endingQuantityDelta: string;
+        }>;
+        policyDecisionDiff: {
+          policyChanged: boolean;
+          baselineMethod: string;
+          revisedMethod: string;
+          summary: string;
+        };
+        auditDiff?: unknown[];
+      };
+
+      expect(structured.cogsDeltaMinor).toBe(4800);
+      expect(structured.endingInventoryDeltaMinor).toBe(-4800);
+
+      const widgetDiff = structured.skuDiffs.find((s) => s.sku === 'SKU-WIDGET-01');
+      expect(widgetDiff?.baselineEndingQuantity).toBe('13');
+      expect(widgetDiff?.revisedEndingQuantity).toBe('13');
+      expect(widgetDiff?.endingQuantityDelta).toBe('0');
+
+      expect(structured.policyDecisionDiff.policyChanged).toBe(true);
+      expect(structured.policyDecisionDiff.baselineMethod).toBe('FIFO');
+      expect(structured.policyDecisionDiff.revisedMethod).toBe('LIFO');
+      expect(structured.policyDecisionDiff.summary).toContain('FIFO');
+      expect(structured.policyDecisionDiff.summary).toContain('LIFO');
+      expect(structured.auditDiff?.length).toBeGreaterThanOrEqual(1);
+    });
+
+    it('simulate_kit_cogs rolls up SKU-WIDGET-01 with BOX -> EA UoM conversion and reports shortages cleanly', async () => {
+      // Consumes 1.5 BOX (= 6 EA @ 1000 from lot-2026-11-01 = 6000) + 2 EA fastener @ 250 (= 500) + 500 overhead = 7000 for 2 kits -> 3500 unit cost
+      const res = await client.callTool({
+        name: 'simulate_kit_cogs',
+        arguments: {
+          policy: {
+            policyId: 'widget-kit-fifo',
+            method: 'FIFO',
+            currency: 'USD',
+            roundingMode: 'HALF_EVEN',
+            uomConversions: {
+              'SKU-WIDGET-01': { baseUnit: 'EA', conversions: { EA: 1, BOX: 4 } },
+              'SKU-FASTENER-01': { baseUnit: 'EA', conversions: { EA: 1 } },
+              'KIT-WIDGET-BUNDLE': { baseUnit: 'EA', conversions: { EA: 1 } }
+            }
+          },
+          openingLayers: skuWidget01Fixture.openingLayers,
+          componentReceipts: [
+            {
+              eventId: 'rcpt-fastener',
+              type: 'RECEIPT',
+              tenantId: skuWidget01Fixture.tenantId,
+              sku: 'SKU-FASTENER-01',
+              occurredAt: '2026-11-18T15:00:00Z',
+              timezone: skuWidget01Fixture.timezone,
+              quantity: 10,
+              unit: 'EA',
+              unitCostMinorUnits: 250
+            }
+          ],
+          kitBuild: {
+            eventId: 'kb-widget-01',
+            type: 'KIT_BUILD',
+            tenantId: skuWidget01Fixture.tenantId,
+            sku: 'KIT-WIDGET-BUNDLE',
+            occurredAt: '2026-11-23T15:00:00Z',
+            timezone: skuWidget01Fixture.timezone,
+            quantity: 2,
+            unit: 'EA',
+            assemblyOverheadMinorUnits: 500,
+            components: [
+              { sku: 'SKU-WIDGET-01', quantity: '1.5', unit: 'BOX' },
+              { sku: 'SKU-FASTENER-01', quantity: 2, unit: 'EA' }
+            ]
+          }
+        }
+      });
+
+      expect(res.isError).not.toBe(true);
+      const structured = res.structuredContent as {
+        totalKitCostMinor: number;
+        unitKitCostMinor: number;
+        componentBreakdown: Array<{
+          componentSku: string;
+          quantityConsumed: string;
+          totalCostMinorUnits: number;
+        }>;
+      };
+
+      expect(structured.totalKitCostMinor).toBe(7000);
+      expect(structured.unitKitCostMinor).toBe(3500);
+      expect(structured.componentBreakdown).toHaveLength(2);
+      expect(structured.componentBreakdown[0]).toMatchObject({
+        componentSku: 'SKU-WIDGET-01',
+        quantityConsumed: '6',
+        totalCostMinorUnits: 6000
+      });
+      expect(structured.componentBreakdown[1]).toMatchObject({
+        componentSku: 'SKU-FASTENER-01',
+        quantityConsumed: '2',
+        totalCostMinorUnits: 500
+      });
+
+      // Insufficient stock returns structured MCP tool error without throwing transport exception
+      const shortage = await client.callTool({
+        name: 'simulate_kit_cogs',
+        arguments: {
+          policy: {
+            policyId: 'widget-kit-short',
+            method: 'FIFO',
+            currency: 'USD',
+            roundingMode: 'HALF_EVEN',
+            uomConversions: {
+              'SKU-WIDGET-01': { baseUnit: 'EA', conversions: { EA: 1, BOX: 4 } },
+              'KIT-WIDGET-BUNDLE': { baseUnit: 'EA', conversions: { EA: 1 } }
+            }
+          },
+          openingLayers: skuWidget01Fixture.openingLayers, // 15 EA available
+          componentReceipts: [],
+          kitBuild: {
+            eventId: 'kb-widget-short',
+            type: 'KIT_BUILD',
+            tenantId: skuWidget01Fixture.tenantId,
+            sku: 'KIT-WIDGET-BUNDLE',
+            occurredAt: '2026-11-23T15:00:00Z',
+            timezone: skuWidget01Fixture.timezone,
+            quantity: 1,
+            unit: 'EA',
+            components: [{ sku: 'SKU-WIDGET-01', quantity: 5, unit: 'BOX' }] // 20 EA > 15 EA
+          }
+        }
+      });
+
+      expect(shortage.isError).toBe(true);
+      const parsedErr = JSON.parse(
+        (shortage.content as Array<{ text: string }>)[0]?.text ?? '{}'
+      ) as { error?: { code?: string; details?: { sku?: string } } };
+      expect(parsedErr.error?.code).toBe('INSUFFICIENT_STOCK');
+      expect(parsedErr.error?.details?.sku).toBe('SKU-WIDGET-01');
+    });
+
+    it('rejects offset-less ISO timestamps on openingLayers and guarantees deterministic idempotency across shuffled metadata key order', async () => {
+      // Offset-less receivedAt on openingLayers
+      const badLayerTimestamp = await client.callTool({
+        name: 'simulate_cost_layer_valuation',
+        arguments: {
+          policy: {
+            policyId: 'widget-fifo',
+            method: 'FIFO',
+            currency: 'USD',
+            roundingMode: 'HALF_EVEN'
+          },
+          openingLayers: [
+            {
+              ...skuWidget01Fixture.openingLayers[0]!,
+              receivedAt: '2026-11-01T15:00:00'
+            }
+          ],
+          events: []
+        }
+      });
+      expect(badLayerTimestamp.isError).toBe(true);
+
+      // Deterministic idempotency across repeated calls and shuffled metadata key order
+      const run1 = await client.callTool({
+        name: 'simulate_cost_layer_valuation',
+        arguments: {
+          policy: {
+            policyId: 'widget-fifo',
+            method: 'FIFO',
+            currency: 'USD',
+            roundingMode: 'HALF_EVEN'
+          },
+          openingLayers: skuWidget01Fixture.openingLayers,
+          events: skuWidget01Fixture.events
+        }
+      });
+
+      const reorderedOpeningLayers = skuWidget01Fixture.openingLayers.map((layer) => ({
+        currency: layer.currency,
+        metadata: {
+          receiptReference: layer.metadata.receiptReference,
+          lotNumber: layer.metadata.lotNumber
+        },
+        remainingValueMinorUnits: layer.remainingValueMinorUnits,
+        unitCostMinorUnits: layer.unitCostMinorUnits,
+        baseUnit: layer.baseUnit,
+        remainingQuantity: layer.remainingQuantity,
+        originalQuantity: layer.originalQuantity,
+        timezone: layer.timezone,
+        receivedAt: layer.receivedAt,
+        sku: layer.sku,
+        tenantId: layer.tenantId,
+        layerId: layer.layerId
+      }));
+
+      const run2 = await client.callTool({
+        name: 'simulate_cost_layer_valuation',
+        arguments: {
+          events: skuWidget01Fixture.events,
+          openingLayers: reorderedOpeningLayers,
+          policy: {
+            roundingMode: 'HALF_EVEN',
+            currency: 'USD',
+            method: 'FIFO',
+            policyId: 'widget-fifo'
+          }
+        }
+      });
+
+      const s1 = run1.structuredContent as { statementId: string; correlationId: string };
+      const s2 = run2.structuredContent as { statementId: string; correlationId: string };
+
+      expect(s1.statementId).toMatch(/^[a-f0-9]{64}$/);
+      expect(s1.statementId).toBe(s2.statementId);
+      expect(s1.correlationId).toBe(s2.correlationId);
+    });
   });
 });

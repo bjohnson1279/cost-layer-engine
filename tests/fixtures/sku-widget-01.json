@@ -1,0 +1,67 @@
+{
+  "tenantId": "tenant-widget",
+  "sku": "SKU-WIDGET-01",
+  "currency": "USD",
+  "timezone": "America/Denver",
+  "openingLayers": [
+    {
+      "layerId": "lot-2026-11-01",
+      "tenantId": "tenant-widget",
+      "sku": "SKU-WIDGET-01",
+      "receivedAt": "2026-11-01T15:00:00Z",
+      "timezone": "America/Denver",
+      "originalQuantity": "10",
+      "remainingQuantity": "10",
+      "baseUnit": "EA",
+      "unitCostMinorUnits": 1000,
+      "remainingValueMinorUnits": 10000,
+      "currency": "USD",
+      "metadata": {
+        "lotNumber": "lot-2026-11-01",
+        "receiptReference": "init-01"
+      }
+    },
+    {
+      "layerId": "lot-2026-11-15",
+      "tenantId": "tenant-widget",
+      "sku": "SKU-WIDGET-01",
+      "receivedAt": "2026-11-15T15:00:00Z",
+      "timezone": "America/Denver",
+      "originalQuantity": "5",
+      "remainingQuantity": "5",
+      "baseUnit": "EA",
+      "unitCostMinorUnits": 1400,
+      "remainingValueMinorUnits": 7000,
+      "currency": "USD",
+      "metadata": {
+        "lotNumber": "lot-2026-11-15",
+        "receiptReference": "init-02"
+      }
+    }
+  ],
+  "events": [
+    {
+      "eventId": "mov-01",
+      "type": "RECEIPT",
+      "tenantId": "tenant-widget",
+      "sku": "SKU-WIDGET-01",
+      "occurredAt": "2026-11-20T15:00:00Z",
+      "timezone": "America/Denver",
+      "quantity": 5,
+      "unit": "EA",
+      "unitCostMinorUnits": 1800,
+      "layerId": "mov-01",
+      "lotNumber": "lot-2026-11-20"
+    },
+    {
+      "eventId": "mov-02",
+      "type": "ISSUE",
+      "tenantId": "tenant-widget",
+      "sku": "SKU-WIDGET-01",
+      "occurredAt": "2026-11-22T15:00:00Z",
+      "timezone": "America/Denver",
+      "quantity": 7,
+      "unit": "EA"
+    }
+  ]
+}

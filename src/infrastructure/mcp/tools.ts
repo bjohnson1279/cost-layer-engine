@@ -30,6 +30,10 @@ export const DEFAULT_MCP_TOOL_LIMITS: McpToolLimits = Object.freeze({
   maxOpeningLayers: 500
 });
 
+export const DiffValuationMcpRequestSchema = DiffValuationRequestSchema.extend({
+  includeAuditDiff: z.boolean().optional()
+});
+
 export const SimulateKitCogsRequestSchema = z.object({
   correlationId: z.string().trim().min(1).optional(),
   policy: ValuationPolicyConfigSchema,
@@ -154,12 +158,12 @@ export function registerValuationMcpTools(
       title: 'Diff Valuation Scenarios',
       description:
         'Deterministically diff two valuation scenarios to measure retroactive movement edit impact or policy-change (e.g. FIFO vs LIFO) COGS and ending inventory deltas.',
-      inputSchema: DiffValuationRequestSchema.shape,
+      inputSchema: DiffValuationMcpRequestSchema.shape,
       annotations: { ...READ_ONLY_ANNOTATIONS }
     },
     async (args) => {
       try {
-        const parsed = DiffValuationRequestSchema.parse(args);
+        const parsed = DiffValuationMcpRequestSchema.parse(args);
         assertWithinLimits(
           parsed.baseline.events.length,
           parsed.baseline.openingLayers.length,
@@ -173,7 +177,7 @@ export function registerValuationMcpTools(
           'diff_valuation_scenarios.revised'
         );
         const diff = useCase.diff(parsed.baseline, parsed.revised);
-        return formatValuationDiffResult(diff);
+        return formatValuationDiffResult(diff, { includeAuditDiff: parsed.includeAuditDiff });
       } catch (error) {
         return formatToolError(error);
       }

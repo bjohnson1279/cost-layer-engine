@@ -20,6 +20,7 @@ export interface PolicyDecisionDiffSummary {
   readonly policyChanged: boolean;
   readonly baselineMethod: string;
   readonly revisedMethod: string;
+  readonly summary: string;
 }
 
 export class McpBatchLimitError extends Error {
@@ -116,6 +117,23 @@ export function formatKitCogsResult(
   const componentRollups: readonly KitComponentValuation[] = kitLine?.kitComponents ?? [];
   const kitBuildValueMinor = kitLine?.receiptValueMinorUnits ?? 0;
 
+  const kitBalance = kitLine
+    ? ledger.endingBalances.find(
+        (b) => b.tenantId === kitLine.tenantId && b.sku === kitLine.sku
+      )
+    : undefined;
+  const kitLayer = kitLine?.createdLayerId
+    ? kitBalance?.layers.find((l) => l.layerId === kitLine.createdLayerId)
+    : undefined;
+  const kitIssueDepletion = ledger.lineItems
+    .find((item) => item.eventType === 'ISSUE' && item.sku === kitLine?.sku)
+    ?.depletions.find((d) => d.layerId === kitLine?.createdLayerId);
+  const unitKitCostMinor =
+    kitLayer?.unitCostMinorUnits ??
+    kitIssueDepletion?.unitCostMinorUnits ??
+    kitBalance?.weightedAverageUnitCostMinorUnits ??
+    0;
+
   const structuredContent: Record<string, unknown> = {
     statementId: ledger.statementId,
     correlationId: ledger.correlationId,
@@ -123,9 +141,12 @@ export function formatKitCogsResult(
     kitSku: kitLine?.sku ?? null,
     kitLayerId: kitLine?.createdLayerId ?? null,
     kitBuildValueMinor,
+    totalKitCostMinor: kitBuildValueMinor,
+    unitKitCostMinor,
     cogsMinor: ledger.totals.totalCogsMinorUnits,
     endingInventoryMinor: ledger.totals.totalEndingValueMinorUnits,
     componentRollups,
+    componentBreakdown: componentRollups,
     layerDeltas,
     policyDecisionDiff: null,
     auditEntries: ledger.auditTrail as readonly AuditEntrySnapshot[]
@@ -133,7 +154,7 @@ export function formatKitCogsResult(
 
   const summary =
     `Kit COGS simulation (${ledger.policy.method}/${ledger.currency}) for ${kitLine?.sku ?? 'kit'}: ` +
-    `BuildValue=${kitBuildValueMinor} minor units across ${componentRollups.length} component(s), ` +
+    `BuildValue=${kitBuildValueMinor} minor units (unit=${unitKitCostMinor}) across ${componentRollups.length} component(s), ` +
     `IssuedCOGS=${ledger.totals.totalCogsMinorUnits} minor units, ` +
     `EndingInventory=${ledger.totals.totalEndingValueMinorUnits} minor units.`;
 
@@ -143,11 +164,19 @@ export function formatKitCogsResult(
   };
 }
 
-export function formatValuationDiffResult(diff: ValuationDiffResult): CallToolResult {
+export function formatValuationDiffResult(
+  diff: ValuationDiffResult,
+  options: { readonly includeAuditDiff?: boolean } = {}
+): CallToolResult {
+  const summaryNote = diff.policyChanged
+    ? `Depletion order switched from ${diff.baselineMethod} to ${diff.revisedMethod} (COGS delta ${diff.cogsDeltaMinorUnits} ${diff.currency})`
+    : `Policy unchanged (${diff.baselineMethod}); movement or input delta applied (COGS delta ${diff.cogsDeltaMinorUnits} ${diff.currency})`;
+
   const policyDecisionDiff: PolicyDecisionDiffSummary = {
     policyChanged: diff.policyChanged,
     baselineMethod: diff.baselineMethod,
-    revisedMethod: diff.revisedMethod
+    revisedMethod: diff.revisedMethod,
+    summary: summaryNote
   };
 
   const structuredContent: Record<string, unknown> = {
@@ -159,11 +188,14 @@ export function formatValuationDiffResult(diff: ValuationDiffResult): CallToolRe
     currency: diff.currency,
     cogsMinor: diff.cogsDeltaMinorUnits,
     endingInventoryMinor: diff.endingValueDeltaMinorUnits,
+    cogsDeltaMinor: diff.cogsDeltaMinorUnits,
+    endingInventoryDeltaMinor: diff.endingValueDeltaMinorUnits,
     layerDeltas: [],
     policyDecisionDiff,
     skuDiffs: diff.skuDiffs,
     eventDiffs: diff.eventDiffs,
-    auditEntries: diff.auditTrail
+    auditEntries: diff.auditTrail,
+    ...(options.includeAuditDiff ? { auditDiff: diff.auditTrail } : {})
   };
 
   const summary =
