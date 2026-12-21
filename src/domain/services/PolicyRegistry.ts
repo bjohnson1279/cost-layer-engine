@@ -7,6 +7,7 @@ import type {
 import { compareUtcTimestamps } from '../utils/timestamp.js';
 import { CostLayer } from '../value-objects/CostLayer.js';
 import { Money } from '../value-objects/Money.js';
+import { roundUnitCost } from '../value-objects/UnitCost.js';
 import { Quantity } from '../value-objects/Quantity.js';
 import { ValuationPolicyConfig } from '../value-objects/ValuationPolicyConfig.js';
 
@@ -34,6 +35,12 @@ export interface PolicyDescriptor {
 
 export interface PolicyStrategy {
   readonly descriptor: PolicyDescriptor;
+  /**
+   * Total order in which this policy draws from layers (negative: `a` is drawn first).
+   * Allocating from the first N layers in this order gives the same result as allocating
+   * from all of them, which lets callers keep layers pre-sorted and pass only a prefix.
+   */
+  compare(a: CostLayer, b: CostLayer, policy: ValuationPolicyConfig): number;
   allocate(
     activeLayers: readonly CostLayer[],
     requested: Quantity,
@@ -42,7 +49,7 @@ export interface PolicyStrategy {
   ): AllocationResult;
 }
 
-type LayerComparator = (a: CostLayer, b: CostLayer, policy: ValuationPolicyConfig) => number;
+export type LayerComparator = (a: CostLayer, b: CostLayer, policy: ValuationPolicyConfig) => number;
 
 function allocateDiscreteLayers(
   activeLayers: readonly CostLayer[],
@@ -101,19 +108,19 @@ function allocateDiscreteLayers(
   };
 }
 
-function compareFifo(a: CostLayer, b: CostLayer): number {
+export function compareFifo(a: CostLayer, b: CostLayer): number {
   const timeCmp = compareUtcTimestamps(a.receivedAt, b.receivedAt);
   if (timeCmp !== 0) return timeCmp;
   return a.layerId.localeCompare(b.layerId);
 }
 
-function compareLifo(a: CostLayer, b: CostLayer): number {
+export function compareLifo(a: CostLayer, b: CostLayer): number {
   const timeCmp = compareUtcTimestamps(b.receivedAt, a.receivedAt);
   if (timeCmp !== 0) return timeCmp;
   return b.layerId.localeCompare(a.layerId);
 }
 
-function compareFefo(a: CostLayer, b: CostLayer, policy: ValuationPolicyConfig): number {
+export function compareFefo(a: CostLayer, b: CostLayer, policy: ValuationPolicyConfig): number {
   const expA = a.metadata.expiresAt ?? null;
   const expB = b.metadata.expiresAt ?? null;
 
@@ -144,7 +151,7 @@ function compareFefo(a: CostLayer, b: CostLayer, policy: ValuationPolicyConfig):
  * Splits a non-negative integer amount across weights so the parts sum exactly to the
  * amount (largest-remainder method, ties to the earlier weight).
  */
-function distributeMinorUnits(amount: number, weights: readonly Decimal[]): number[] {
+export function distributeMinorUnits(amount: number, weights: readonly Decimal[]): number[] {
   const totalWeight = weights.reduce((sum, w) => sum.plus(w), new Decimal(0));
   if (totalWeight.isZero()) {
     return weights.map(() => 0);
@@ -196,68 +203,100 @@ function allocateWeightedAverage(
     );
   }
 
-  const avgUnitCostMinorUnits = Money.roundDecimalToMinorUnits(
-    new Decimal(totalValueMinorUnits).div(totalQtyDec),
+  const ordered = [...activeLayers].sort(compareFifo);
+  const draw = drawAtWeightedAverage(ordered, requested, totalQtyDec, totalValueMinorUnits, policy);
+
+  // Re-spread what is left so every remaining unit carries the average cost.
+  const remaining = [...draw.remainders, ...ordered.slice(draw.drawnCount)];
+  const shares = distributeMinorUnits(
+    totalValueMinorUnits - draw.totalCostMinorUnits,
+    remaining.map((layer) => layer.remainingQuantity.baseValue)
+  );
+
+  return {
+    depletions: draw.depletions,
+    totalCostMinorUnits: draw.totalCostMinorUnits,
+    updatedLayers: remaining.map((layer, i) => layer.withRemainingValue(shares[i] ?? 0)),
+    depletedArchive: draw.depletedArchive
+  };
+}
+
+export interface WeightedAverageDraw {
+  readonly depletions: readonly LayerDepletionRecord[];
+  readonly totalCostMinorUnits: number;
+  /** How many of the leading layers were drawn from. */
+  readonly drawnCount: number;
+  /**
+   * Drawn layers that still have quantity, in order. Their remaining values are not
+   * meaningful: under weighted average, value belongs to the pool, not to a layer.
+   */
+  readonly remainders: readonly CostLayer[];
+  readonly depletedArchive: readonly CostLayer[];
+}
+
+/**
+ * Draws `requested` at the pool's moving-average cost from layers already in draw order.
+ * Only as many leading layers as needed are touched, so `ordered` may be just a prefix of
+ * the pool, as long as `poolQuantity`/`poolValueMinorUnits` describe the whole pool.
+ */
+export function drawAtWeightedAverage(
+  ordered: readonly CostLayer[],
+  requested: Quantity,
+  poolQuantity: Decimal,
+  poolValueMinorUnits: number,
+  policy: ValuationPolicyConfig
+): WeightedAverageDraw {
+  const avgUnitCostMinorUnits = roundUnitCost(
+    new Decimal(poolValueMinorUnits).div(poolQuantity),
     policy.roundingMode
   );
-  const remainingQtyDec = totalQtyDec.minus(requested.baseValue);
-  const consumedMinorUnits = remainingQtyDec.isZero()
-    ? totalValueMinorUnits
+  const consumedMinorUnits = poolQuantity.eq(requested.baseValue)
+    ? poolValueMinorUnits
     : Money.roundDecimalToMinorUnits(
-        requested.baseValue.div(totalQtyDec).mul(totalValueMinorUnits),
+        requested.baseValue.div(poolQuantity).mul(poolValueMinorUnits),
         policy.roundingMode
       );
-  const remainingValueMinorUnits = totalValueMinorUnits - consumedMinorUnits;
 
   // Quantity leaves the oldest layers first.
-  const ordered = [...activeLayers].sort(compareFifo);
   let stillToTake = requested.baseValue;
-  const takes = ordered.map((layer) => {
+  const takes: Decimal[] = [];
+  for (const layer of ordered) {
+    if (stillToTake.isZero()) break;
     const take = Decimal.min(stillToTake, layer.remainingQuantity.baseValue);
+    takes.push(take);
     stillToTake = stillToTake.minus(take);
-    return take;
-  });
-
+  }
   const consumedShares = distributeMinorUnits(consumedMinorUnits, takes);
-  const remainingShares = distributeMinorUnits(
-    remainingValueMinorUnits,
-    ordered.map((layer, i) => layer.remainingQuantity.baseValue.minus(takes[i] ?? 0))
-  );
 
   const depletions: LayerDepletionRecord[] = [];
-  const updatedLayers: CostLayer[] = [];
+  const remainders: CostLayer[] = [];
   const depletedArchive: CostLayer[] = [];
-
-  ordered.forEach((layer, i) => {
-    const take = takes[i] ?? new Decimal(0);
-    const keptValue = remainingShares[i] ?? 0;
-    let next = layer;
-    if (take.gt(0)) {
-      next = layer.deplete(Quantity.fromBase(take, requested.baseUnit), policy.roundingMode).remainingLayer;
-      depletions.push({
-        layerId: layer.layerId,
-        quantityDepleted: take.toFixed(),
-        baseUnit: requested.baseUnit,
-        unitCostMinorUnits: avgUnitCostMinorUnits,
-        totalCostMinorUnits: consumedShares[i] ?? 0,
-        remainingQuantityAfter: next.remainingQuantityString,
-        partialSplit: !next.isDepleted(),
-        lotNumber: layer.metadata.lotNumber ?? null,
-        expiresAt: layer.metadata.expiresAt ?? null
-      });
-    }
-    next = next.withRemainingValue(next.isDepleted() ? 0 : keptValue);
+  takes.forEach((take, i) => {
+    const layer = ordered[i]!;
+    const next = layer.deplete(Quantity.fromBase(take, requested.baseUnit), policy.roundingMode).remainingLayer;
+    depletions.push({
+      layerId: layer.layerId,
+      quantityDepleted: take.toFixed(),
+      baseUnit: requested.baseUnit,
+      unitCostMinorUnits: avgUnitCostMinorUnits,
+      totalCostMinorUnits: consumedShares[i] ?? 0,
+      remainingQuantityAfter: next.remainingQuantityString,
+      partialSplit: !next.isDepleted(),
+      lotNumber: layer.metadata.lotNumber ?? null,
+      expiresAt: layer.metadata.expiresAt ?? null
+    });
     if (next.isDepleted()) {
       depletedArchive.push(next);
     } else {
-      updatedLayers.push(next);
+      remainders.push(next);
     }
   });
 
   return {
     depletions,
     totalCostMinorUnits: consumedMinorUnits,
-    updatedLayers,
+    drawnCount: takes.length,
+    remainders,
     depletedArchive
   };
 }
@@ -271,6 +310,7 @@ export const POLICY_REGISTRY: Readonly<Record<ValuationMethod, PolicyStrategy>> 
       mode: 'DISCRETE_LAYERS',
       supportsExpiryOrdering: false
     },
+    compare: compareFifo,
     allocate: (layers, qty, policy, ctx) =>
       allocateDiscreteLayers(layers, qty, policy, ctx, compareFifo)
   },
@@ -282,6 +322,7 @@ export const POLICY_REGISTRY: Readonly<Record<ValuationMethod, PolicyStrategy>> 
       mode: 'DISCRETE_LAYERS',
       supportsExpiryOrdering: false
     },
+    compare: compareLifo,
     allocate: (layers, qty, policy, ctx) =>
       allocateDiscreteLayers(layers, qty, policy, ctx, compareLifo)
   },
@@ -293,6 +334,7 @@ export const POLICY_REGISTRY: Readonly<Record<ValuationMethod, PolicyStrategy>> 
       mode: 'DISCRETE_LAYERS',
       supportsExpiryOrdering: true
     },
+    compare: compareFefo,
     allocate: (layers, qty, policy, ctx) =>
       allocateDiscreteLayers(layers, qty, policy, ctx, compareFefo)
   },
@@ -304,6 +346,7 @@ export const POLICY_REGISTRY: Readonly<Record<ValuationMethod, PolicyStrategy>> 
       mode: 'POOLED_AVERAGE',
       supportsExpiryOrdering: false
     },
+    compare: compareFifo,
     allocate: allocateWeightedAverage
   }
 });

@@ -8,6 +8,7 @@ import type {
 } from '../types.js';
 import { assertValidIanaTimezone, assertValidUtcTimestamp } from '../utils/timestamp.js';
 import { Money } from './Money.js';
+import { UnitCost, assertValidUnitCost } from './UnitCost.js';
 import { Quantity } from './Quantity.js';
 
 export interface LayerDepletionOutcome {
@@ -23,7 +24,7 @@ export class CostLayer {
   public readonly timezone: string;
   public readonly originalQuantity: Quantity;
   public readonly remainingQuantity: Quantity;
-  public readonly unitCost: Money;
+  public readonly unitCost: UnitCost;
   public readonly remainingValue: Money;
   public readonly metadata: CostLayerMetadata;
 
@@ -35,7 +36,7 @@ export class CostLayer {
     timezone: string,
     originalQuantity: Quantity,
     remainingQuantity: Quantity,
-    unitCost: Money,
+    unitCost: UnitCost,
     remainingValue: Money,
     metadata: CostLayerMetadata
   ) {
@@ -80,17 +81,14 @@ export class CostLayer {
       );
     }
 
-    const unitCost = Money.fromMinorUnits(snapshot.unitCostMinorUnits, snapshot.currency);
-    if (unitCost.isNegative()) {
-      throw new DomainInvariantError(
-        'NEGATIVE_UNIT_COST',
-        `Layer "${snapshot.layerId}" unitCostMinorUnits cannot be negative`
-      );
-    }
-
     const remainingValue = Money.fromMinorUnits(
       snapshot.remainingValueMinorUnits,
       snapshot.currency
+    );
+    const unitCost = UnitCost.create(
+      snapshot.unitCostMinorUnits,
+      remainingValue.currency,
+      `Layer "${snapshot.layerId}" unitCostMinorUnits`
     );
     if (remainingValue.isNegative()) {
       throw new DomainInvariantError(
@@ -123,7 +121,7 @@ export class CostLayer {
   }
 
   public get currency(): string {
-    return this.unitCost.currency;
+    return this.remainingValue.currency;
   }
 
   public get remainingQuantityString(): string {
@@ -216,7 +214,10 @@ export class CostLayer {
       ? nextRemainingQty
       : this.originalQuantity;
 
-    const unitCostToUse = overrideUnitCostMinorUnits ?? this.unitCost.minorUnits;
+    const unitCostToUse =
+      overrideUnitCostMinorUnits === undefined
+        ? this.unitCost.minorUnits
+        : assertValidUnitCost(overrideUnitCostMinorUnits);
     const addedMinorUnits = Money.roundDecimalToMinorUnits(
       new Decimal(unitCostToUse).mul(quantityToRestore.baseValue),
       roundingMode

@@ -1,0 +1,155 @@
+import { Decimal } from 'decimal.js';
+import { DomainInvariantError, InsufficientStockError } from '../errors.js';
+import type { CostLayer } from '../value-objects/CostLayer.js';
+import { Quantity } from '../value-objects/Quantity.js';
+import type { ValuationPolicyConfig } from '../value-objects/ValuationPolicyConfig.js';
+import {
+  type AllocationContext,
+  type AllocationResult,
+  type PolicyStrategy,
+  distributeMinorUnits,
+  drawAtWeightedAverage,
+  getPolicyStrategy
+} from './PolicyRegistry.js';
+
+export type LayerAllocateFn = (
+  activeLayers: readonly CostLayer[],
+  requested: Quantity,
+  policy: ValuationPolicyConfig,
+  context: AllocationContext
+) => AllocationResult;
+
+/**
+ * The active cost layers of one (tenant, SKU), kept in the policy's draw order with running
+ * totals. An issue only touches the layers it draws from, so its cost does not grow with the
+ * number of open layers (apart from an array splice).
+ *
+ * Under WEIGHTED_AVERAGE the book's total value is the pool value, and individual layer values
+ * are only spread out when layers are read through {@link layersWithValues}.
+ */
+export class LayerBook {
+  private readonly layers: CostLayer[] = [];
+  private readonly layerIds = new Set<string>();
+  private totalQuantity = new Decimal(0);
+  private totalValue = 0;
+  private readonly strategy: PolicyStrategy;
+  private readonly pooled: boolean;
+
+  constructor(
+    private readonly policy: ValuationPolicyConfig,
+    private readonly allocateDiscrete: LayerAllocateFn
+  ) {
+    this.strategy = getPolicyStrategy(policy.method);
+    this.pooled = this.strategy.descriptor.mode === 'POOLED_AVERAGE';
+  }
+
+  public get quantity(): Decimal {
+    return this.totalQuantity;
+  }
+
+  public get valueMinorUnits(): number {
+    return this.totalValue;
+  }
+
+  public has(layerId: string): boolean {
+    return this.layerIds.has(layerId);
+  }
+
+  public find(layerId: string): CostLayer | undefined {
+    if (!this.layerIds.has(layerId)) return undefined;
+    return this.layers.find((l) => l.layerId === layerId);
+  }
+
+  /** Adds a non-depleted layer at its place in draw order (after any equal keys). */
+  public insert(layer: CostLayer): void {
+    if (layer.isDepleted()) {
+      throw new DomainInvariantError('INSERT_DEPLETED_LAYER', `Layer "${layer.layerId}" has no remaining quantity`);
+    }
+    let lo = 0;
+    let hi = this.layers.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (this.strategy.compare(layer, this.layers[mid]!, this.policy) < 0) {
+        hi = mid;
+      } else {
+        lo = mid + 1;
+      }
+    }
+    this.layers.splice(lo, 0, layer);
+    this.layerIds.add(layer.layerId);
+    this.totalQuantity = this.totalQuantity.plus(layer.remainingQuantity.baseValue);
+    this.totalValue += layer.remainingValueMinorUnits;
+  }
+
+  /** Swaps in a new version of an active layer whose draw-order key is unchanged (e.g. a restock). */
+  public replace(next: CostLayer): void {
+    const index = this.layers.findIndex((l) => l.layerId === next.layerId);
+    const previous = this.layers[index];
+    if (!previous) {
+      throw new DomainInvariantError('LAYER_NOT_ACTIVE', `Layer "${next.layerId}" is not active`);
+    }
+    this.layers[index] = next;
+    this.totalQuantity = this.totalQuantity
+      .minus(previous.remainingQuantity.baseValue)
+      .plus(next.remainingQuantity.baseValue);
+    this.totalValue += next.remainingValueMinorUnits - previous.remainingValueMinorUnits;
+  }
+
+  /** Draws `requested` by the policy. `updatedLayers` holds only the layers that were drawn from and remain. */
+  public allocate(requested: Quantity, context: AllocationContext): AllocationResult {
+    if (this.totalQuantity.lt(requested.baseValue)) {
+      throw new InsufficientStockError(
+        context.tenantId,
+        context.sku,
+        requested.baseValueString,
+        this.totalQuantity.toFixed(),
+        requested.baseUnit
+      );
+    }
+
+    // The leading layers that cover the request.
+    let prefixLength = 0;
+    let covered = new Decimal(0);
+    while (covered.lt(requested.baseValue) && prefixLength < this.layers.length) {
+      covered = covered.plus(this.layers[prefixLength]!.remainingQuantity.baseValue);
+      prefixLength++;
+    }
+    const prefix = this.layers.slice(0, prefixLength);
+
+    let result: AllocationResult;
+    if (this.pooled) {
+      const draw = drawAtWeightedAverage(prefix, requested, this.totalQuantity, this.totalValue, this.policy);
+      result = {
+        depletions: draw.depletions,
+        totalCostMinorUnits: draw.totalCostMinorUnits,
+        updatedLayers: draw.remainders,
+        depletedArchive: draw.depletedArchive
+      };
+    } else {
+      result = this.allocateDiscrete(prefix, requested, this.policy, context);
+    }
+
+    this.layers.splice(0, prefixLength, ...result.updatedLayers);
+    for (const archived of result.depletedArchive) {
+      this.layerIds.delete(archived.layerId);
+    }
+    this.totalQuantity = this.totalQuantity.minus(requested.baseValue);
+    this.totalValue -= result.totalCostMinorUnits;
+    return result;
+  }
+
+  /**
+   * Active layers in draw order with their remaining values. Under weighted average the pool
+   * value is spread across layers by quantity, so every unit carries the average cost.
+   */
+  public layersWithValues(): CostLayer[] {
+    if (!this.pooled) {
+      return [...this.layers];
+    }
+    const shares = distributeMinorUnits(
+      this.totalValue,
+      this.layers.map((l) => l.remainingQuantity.baseValue)
+    );
+    return this.layers.map((l, i) => l.withRemainingValue(shares[i] ?? 0));
+  }
+}
