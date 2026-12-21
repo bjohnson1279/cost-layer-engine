@@ -89,13 +89,15 @@ describe('Golden Fixtures & Boundary Scenarios', () => {
     // Issue 13: 4 @ 1200 (4800) + 6 @ 1500 (9000) + 3 @ 1800 (5400) = 19200
     // Adj -2: 2 @ 1800 = 3600
     // Ending: 5 @ 1800 = 9000
-    // Accounting identity: Opening (4800) + Receipts (27000) === COGS+Shrink (22800) + Ending (9000)
+    // Accounting identity: Opening (4800) + Receipts (27000) + Net Adjustments (-3600)
+    //   === COGS (19200) + Ending (9000)
     expect(ledger.totals.totalReceiptsMinorUnits).toBe(27000);
-    expect(ledger.totals.totalCogsMinorUnits).toBe(22800);
+    expect(ledger.totals.totalCogsMinorUnits).toBe(19200);
+    expect(ledger.totals.totalAdjustmentsMinorUnits).toBe(-3600);
     expect(ledger.totals.totalEndingValueMinorUnits).toBe(9000);
-    expect(4800 + ledger.totals.totalReceiptsMinorUnits).toBe(
-      ledger.totals.totalCogsMinorUnits + ledger.totals.totalEndingValueMinorUnits
-    );
+    expect(
+      4800 + ledger.totals.totalReceiptsMinorUnits + ledger.totals.totalAdjustmentsMinorUnits
+    ).toBe(ledger.totals.totalCogsMinorUnits + ledger.totals.totalEndingValueMinorUnits);
 
     const spanIssue = ledger.lineItems.find((i) => i.eventId === 'issue-span-3');
     expect(spanIssue?.depletions).toHaveLength(3);
