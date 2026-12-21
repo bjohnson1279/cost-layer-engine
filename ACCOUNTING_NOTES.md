@@ -11,7 +11,7 @@ All allocation policies are dispatched through a data-driven `POLICY_REGISTRY` r
 | `FIFO` | Oldest `receivedAt` (UTC) first, tie-broken by `layerId` ascending. | General merchandise, retail, manufacturing. | Permitted under both US GAAP (ASC 330) and IFRS (IAS 2). |
 | `LIFO` | Most recent `receivedAt` (UTC) first, tie-broken by `layerId` descending. | Inflationary cost-flow modeling and comparison. | Permitted under US GAAP (subject to LIFO conformity rules); **prohibited under IFRS (IAS 2)**. |
 | `FEFO` | Earliest `expiresAt` (UTC) first, falling back to `FIFO` order. Missing expiry behavior is configurable (`LAST`, `FIRST`, `REJECT`). | Perishables, pharmaceuticals, food & beverage. | Physical lot-flow heuristic; verify compatibility with financial reporting policy. |
-| `WEIGHTED_AVERAGE` | Moving weighted average across active pool layers. | Homogeneous bulk commodities and high-volume SKUs. | Permitted under both US GAAP and IFRS (IAS 2). |
+| `WEIGHTED_AVERAGE` | Moving weighted average across all active layers. Quantity is drawn from the oldest layers first, and the remaining value is re-spread so every remaining unit carries the average cost. Receipt layers (ids, lot, expiry) are kept. | Homogeneous bulk commodities and high-volume SKUs. | Permitted under both US GAAP and IFRS (IAS 2). |
 
 ## 2. Monetary Precision & Rounding Conservation
 
@@ -37,6 +37,8 @@ All allocation policies are dispatched through a data-driven `POLICY_REGISTRY` r
 
 ## 3. Returns & Restocks
 
+Under `WEIGHTED_AVERAGE`, a layer's `unitCostMinorUnits` stays its original receipt cost, while its `remainingValueMinorUnits` carries the moving-average value. `RETURN_TO_LAYER` restores at the layer's original receipt cost unless the return supplies `unitCostMinorUnits`.
+
 - `RETURN_TO_LAYER`: Restores returned units back into the original cost layer (`targetLayerId`), preserving its original receipt timestamp and unit cost.
 - `NEW_LAYER`: Creates a new cost layer at the return's UTC timestamp using the explicit `unitCostMinorUnits` (or the most recently depleted unit cost if omitted).
 
@@ -45,6 +47,8 @@ All allocation policies are dispatched through a data-driven `POLICY_REGISTRY` r
 `KIT_BUILD` events deplete component SKUs according to the active valuation policy, sum component COGS plus optional `assemblyOverheadMinorUnits`, and capitalize the total into a new finished-goods cost layer.
 
 ## 5. Timestamps & Determinism
+
+- Every movement event must have a unique `eventId` (`DUPLICATE_EVENT_ID`), and a layer id may be used only once per `(tenantId, sku)`, including by opening and depleted layers (`DUPLICATE_LAYER_ID`). Restoring a return into an existing layer reuses that layer and is not a duplicate.
 
 - All event and layer timestamps must be ISO-8601 UTC (`...Z`) accompanied by an explicit IANA timezone identifier (e.g., `America/Denver`, `UTC`).
 - Every calculation produces deterministic SHA-256 `correlationId` and `statementId` digests over canonicalized JSON payloads, enabling idempotent recalculation and auditable retroactive diffs (`POST /api/v1/valuations/diff`).

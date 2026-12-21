@@ -128,11 +128,7 @@ export class ValuationEngine {
       }
       const bucket = getOrCreateBucket(layer.tenantId, layer.sku, layer.baseUnit);
       bucket.lastInflowUnitCostMinorUnits = layer.unitCost.minorUnits;
-      if (layer.isDepleted()) {
-        bucket.archivedLayers.set(layer.layerId, layer);
-      } else {
-        bucket.activeLayers.push(layer);
-      }
+      this.placeInflowLayer(bucket, layer);
       recordAudit({
         timestampUtc: layer.receivedAt,
         timezone: layer.timezone,
@@ -151,6 +147,18 @@ export class ValuationEngine {
       const timezone = assertValidIanaTimezone(event.timezone, `events[${index}].timezone`);
       return { event, occurredAtUtc, timezone, index };
     });
+
+    const seenEventIds = new Set<string>();
+    for (const { event, index } of indexedEvents) {
+      if (seenEventIds.has(event.eventId)) {
+        throw new DomainInvariantError(
+          'DUPLICATE_EVENT_ID',
+          `events[${index}] reuses eventId "${event.eventId}"; every movement event needs a unique eventId`,
+          { eventId: event.eventId, index }
+        );
+      }
+      seenEventIds.add(event.eventId);
+    }
 
     indexedEvents.sort((a, b) => {
       const cmp = compareUtcTimestamps(a.occurredAtUtc, b.occurredAtUtc);
@@ -1062,6 +1070,16 @@ export class ValuationEngine {
   }
 
   private placeInflowLayer(bucket: TenantSkuBucket, layer: CostLayer): void {
+    if (
+      bucket.archivedLayers.has(layer.layerId) ||
+      bucket.activeLayers.some((l) => l.layerId === layer.layerId)
+    ) {
+      throw new DomainInvariantError(
+        'DUPLICATE_LAYER_ID',
+        `Layer id "${layer.layerId}" is already used for tenant "${bucket.tenantId}" SKU "${bucket.sku}"`,
+        { tenantId: bucket.tenantId, sku: bucket.sku, layerId: layer.layerId }
+      );
+    }
     if (layer.isDepleted()) {
       bucket.archivedLayers.set(layer.layerId, layer);
     } else {

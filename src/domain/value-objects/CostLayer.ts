@@ -243,6 +243,38 @@ export class CostLayer {
     return { restoredLayer, restoredValueMinorUnits: addedMinorUnits };
   }
 
+  /**
+   * Returns a copy of this layer carrying a different remaining value, with the same
+   * quantities and metadata. Used by pooled costing methods that re-spread value across layers.
+   */
+  public withRemainingValue(remainingValueMinorUnits: number): CostLayer {
+    const nextRemainingValue = Money.fromMinorUnits(remainingValueMinorUnits, this.currency);
+    if (nextRemainingValue.isNegative()) {
+      throw new DomainInvariantError(
+        'NEGATIVE_LAYER_VALUE',
+        `Layer "${this.layerId}" remaining value cannot be negative`
+      );
+    }
+    if (this.isDepleted() && remainingValueMinorUnits !== 0) {
+      throw new DomainInvariantError(
+        'DEPLETED_LAYER_HAS_VALUE',
+        `Depleted layer "${this.layerId}" cannot carry remaining value`
+      );
+    }
+    return new CostLayer(
+      this.layerId,
+      this.tenantId,
+      this.sku,
+      this.receivedAt,
+      this.timezone,
+      this.originalQuantity,
+      this.remainingQuantity,
+      this.unitCost,
+      nextRemainingValue,
+      this.metadata
+    );
+  }
+
   public toSnapshot(): CostLayerSnapshot {
     return {
       layerId: this.layerId,
