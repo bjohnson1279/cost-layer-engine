@@ -2,10 +2,12 @@ import { Decimal } from 'decimal.js';
 import { DomainInvariantError } from '../errors.js';
 import type {
   KitBuildMovementEvent,
-  KitComponentValuation
+  KitComponentValuation,
+  LayerDepletionRecord
 } from '../types.js';
 import { CostLayer } from '../value-objects/CostLayer.js';
 import { Money } from '../value-objects/Money.js';
+import type { Quantity } from '../value-objects/Quantity.js';
 import { ValuationPolicyConfig } from '../value-objects/ValuationPolicyConfig.js';
 import { LayerAllocator } from './LayerAllocator.js';
 
@@ -16,6 +18,16 @@ export interface KitBuildExecutionResult {
   readonly depletedComponentArchive: ReadonlyMap<string, readonly CostLayer[]>;
   readonly totalBuildValueMinorUnits: number;
 }
+
+/**
+ * Depletes a component SKU and applies the result to the caller's own state.
+ * When supplied to {@link KitValuationService.buildKit}, the service does not
+ * track component layers itself, and the returned layer maps are empty.
+ */
+export type KitComponentAllocator = (
+  componentSku: string,
+  quantity: Quantity
+) => { readonly depletions: readonly LayerDepletionRecord[]; readonly totalCostMinorUnits: number };
 
 export class KitValuationService {
   private readonly allocator: LayerAllocator;
@@ -28,7 +40,8 @@ export class KitValuationService {
     event: KitBuildMovementEvent,
     occurredAtUtc: string,
     getActiveLayers: (tenantId: string, sku: string) => readonly CostLayer[],
-    policy: ValuationPolicyConfig
+    policy: ValuationPolicyConfig,
+    allocateComponent?: KitComponentAllocator
   ): KitBuildExecutionResult {
     if (!event.components || event.components.length === 0) {
       throw new DomainInvariantError(
@@ -67,19 +80,25 @@ export class KitValuationService {
         );
       }
 
-      const currentLayers =
-        updatedComponentLayers.get(component.sku) ?? getActiveLayers(event.tenantId, component.sku);
+      let allocation: { readonly depletions: readonly LayerDepletionRecord[]; readonly totalCostMinorUnits: number };
+      if (allocateComponent) {
+        allocation = allocateComponent(component.sku, compQty);
+      } else {
+        const currentLayers =
+          updatedComponentLayers.get(component.sku) ?? getActiveLayers(event.tenantId, component.sku);
 
-      const allocation = this.allocator.allocate(currentLayers, compQty, policy, {
-        tenantId: event.tenantId,
-        sku: component.sku,
-        occurredAtUtc,
-        timezone: event.timezone
-      });
+        const layerAllocation = this.allocator.allocate(currentLayers, compQty, policy, {
+          tenantId: event.tenantId,
+          sku: component.sku,
+          occurredAtUtc,
+          timezone: event.timezone
+        });
 
-      updatedComponentLayers.set(component.sku, allocation.updatedLayers);
-      const prevArchive = depletedComponentArchive.get(component.sku) ?? [];
-      depletedComponentArchive.set(component.sku, [...prevArchive, ...allocation.depletedArchive]);
+        updatedComponentLayers.set(component.sku, layerAllocation.updatedLayers);
+        const prevArchive = depletedComponentArchive.get(component.sku) ?? [];
+        depletedComponentArchive.set(component.sku, [...prevArchive, ...layerAllocation.depletedArchive]);
+        allocation = layerAllocation;
+      }
 
       componentCostTotal += allocation.totalCostMinorUnits;
       componentValuations.push({

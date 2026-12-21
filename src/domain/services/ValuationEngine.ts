@@ -5,6 +5,7 @@ import type {
   AuditEntrySnapshot,
   EventValuationDiff,
   IssueMovementEvent,
+  LayerDepletionRecord,
   MovementEvent,
   ReceiptMovementEvent,
   ReturnMovementEvent,
@@ -24,9 +25,11 @@ import {
 import { AuditEntry } from '../value-objects/AuditEntry.js';
 import { CostLayer } from '../value-objects/CostLayer.js';
 import { Money } from '../value-objects/Money.js';
+import { Quantity } from '../value-objects/Quantity.js';
 import { ValuationPolicyConfig } from '../value-objects/ValuationPolicyConfig.js';
 import { KitValuationService } from './KitValuationService.js';
 import { LayerAllocator } from './LayerAllocator.js';
+import type { AllocationContext, AllocationResult } from './PolicyRegistry.js';
 
 interface TenantSkuBucket {
   readonly tenantId: string;
@@ -35,10 +38,43 @@ interface TenantSkuBucket {
   activeLayers: CostLayer[];
   archivedLayers: Map<string, CostLayer>;
   lastDepletedUnitCostMinorUnits: number | null;
+  /** Unit cost of the most recent layer that entered this bucket (cost basis fallback for negative inventory). */
+  lastInflowUnitCostMinorUnits: number | null;
+  /** Units issued beyond zero under allowNegativeInventory, and their provisional value. */
+  negativeBalance: NegativeBalance | null;
 }
+
+interface NegativeBalance {
+  readonly quantity: Decimal;
+  readonly valueMinorUnits: number;
+}
+
+interface BucketAllocation {
+  readonly depletions: readonly LayerDepletionRecord[];
+  readonly totalCostMinorUnits: number;
+}
+
+interface InflowSettlement {
+  /** The inflow layer after any units were used to settle a negative balance. */
+  readonly layer: CostLayer;
+  /** Actual cost of the settled units minus their provisional cost; booked to the settling line. */
+  readonly varianceMinorUnits: number;
+}
+
+type AuditRecorder = (entry: Omit<AuditEntrySnapshot, 'sequence'>) => void;
 
 function bucketKey(tenantId: string, sku: string): string {
   return `${tenantId}::${sku}`;
+}
+
+const NEGATIVE_BALANCE_LAYER_PREFIX = 'NEGATIVE:';
+
+function negativeBalanceLayerId(tenantId: string, sku: string): string {
+  return `${NEGATIVE_BALANCE_LAYER_PREFIX}${tenantId}:${sku}`;
+}
+
+function isNegativeBalanceLayerId(layerId: string): boolean {
+  return layerId.startsWith(NEGATIVE_BALANCE_LAYER_PREFIX);
 }
 
 export class ValuationEngine {
@@ -76,7 +112,9 @@ export class ValuationEngine {
         baseUnit: (baseUnit ?? policy.getBaseUnitForSku(sku)).trim().toUpperCase(),
         activeLayers: [],
         archivedLayers: new Map(),
-        lastDepletedUnitCostMinorUnits: null
+        lastDepletedUnitCostMinorUnits: null,
+        lastInflowUnitCostMinorUnits: null,
+        negativeBalance: null
       };
       buckets.set(key, created);
       return created;
@@ -89,6 +127,7 @@ export class ValuationEngine {
         throw new CurrencyMismatchError(policy.currency, layer.currency);
       }
       const bucket = getOrCreateBucket(layer.tenantId, layer.sku, layer.baseUnit);
+      bucket.lastInflowUnitCostMinorUnits = layer.unitCost.minorUnits;
       if (layer.isDepleted()) {
         bucket.archivedLayers.set(layer.layerId, layer);
       } else {
@@ -130,6 +169,7 @@ export class ValuationEngine {
       if (event.type === 'RECEIPT') {
         const line = this.handleReceipt(event, occurredAtUtc, timezone, policy, getOrCreateBucket, recordAudit);
         totalReceiptsMinorUnits += line.receiptValueMinorUnits;
+        totalCogsMinorUnits += line.cogsMinorUnits;
         lineItems.push(line);
       } else if (event.type === 'ISSUE') {
         const line = this.handleIssue(event, occurredAtUtc, timezone, policy, getOrCreateBucket, recordAudit);
@@ -138,37 +178,45 @@ export class ValuationEngine {
       } else if (event.type === 'RETURN') {
         const line = this.handleReturn(event, occurredAtUtc, timezone, policy, getOrCreateBucket, recordAudit);
         totalReturnsMinorUnits += line.receiptValueMinorUnits;
+        totalCogsMinorUnits += line.cogsMinorUnits;
         lineItems.push(line);
       } else if (event.type === 'ADJUSTMENT') {
         const line = this.handleAdjustment(event, occurredAtUtc, timezone, policy, getOrCreateBucket, recordAudit);
+        // Net adjustment: value added minus value removed. Shrink is not COGS, so it is
+        // reported here only (see ACCOUNTING_NOTES.md section 2).
         totalAdjustmentsMinorUnits += line.receiptValueMinorUnits - line.cogsMinorUnits;
-        totalCogsMinorUnits += line.cogsMinorUnits;
         lineItems.push(line);
       } else if (event.type === 'KIT_BUILD') {
         const result = this.kitService.buildKit(
           event,
           occurredAtUtc,
           (tenantId, sku) => getOrCreateBucket(tenantId, sku).activeLayers,
-          policy
+          policy,
+          (componentSku, quantity) =>
+            this.allocateFromBucket(
+              getOrCreateBucket(event.tenantId, componentSku, quantity.baseUnit),
+              quantity,
+              policy,
+              { tenantId: event.tenantId, sku: componentSku, occurredAtUtc, timezone },
+              true,
+              event.eventId,
+              recordAudit
+            )
         );
 
-        for (const [compSku, updatedLayers] of result.updatedComponentLayers.entries()) {
-          const compBucket = getOrCreateBucket(event.tenantId, compSku);
-          compBucket.activeLayers = [...updatedLayers];
-          const archived = result.depletedComponentArchive.get(compSku) ?? [];
-          for (const arch of archived) {
-            compBucket.archivedLayers.set(arch.layerId, arch);
-          }
-          const compVal = result.componentValuations.find((c) => c.componentSku === compSku);
-          const lastDep = compVal?.depletions[compVal.depletions.length - 1];
-          if (lastDep) {
-            compBucket.lastDepletedUnitCostMinorUnits = lastDep.unitCostMinorUnits;
-          }
-        }
-
         const kitBucket = getOrCreateBucket(event.tenantId, event.sku, result.kitLayer.baseUnit);
-        kitBucket.activeLayers.push(result.kitLayer);
-        totalReceiptsMinorUnits += result.totalBuildValueMinorUnits;
+        const kitSettlement = this.settleNegativeBalance(
+          kitBucket, result.kitLayer, policy, event.eventId, occurredAtUtc, timezone, recordAudit
+        );
+        this.placeInflowLayer(kitBucket, kitSettlement.layer);
+        // Component cost moves from component SKUs into the kit layer, so only the
+        // assembly overhead is new value entering inventory.
+        const overheadMinorUnits = result.totalBuildValueMinorUnits - result.componentValuations.reduce(
+          (sum, c) => sum + c.totalCostMinorUnits,
+          0
+        );
+        totalReceiptsMinorUnits += overheadMinorUnits;
+        totalCogsMinorUnits += kitSettlement.varianceMinorUnits;
 
         recordAudit({
           timestampUtc: occurredAtUtc,
@@ -194,7 +242,7 @@ export class ValuationEngine {
           timezone,
           quantityBase: result.kitLayer.remainingQuantityString,
           baseUnit: result.kitLayer.baseUnit,
-          cogsMinorUnits: 0,
+          cogsMinorUnits: kitSettlement.varianceMinorUnits,
           receiptValueMinorUnits: result.totalBuildValueMinorUnits,
           depletions: [],
           createdLayerId: result.kitLayer.layerId,
@@ -213,14 +261,12 @@ export class ValuationEngine {
     let totalEndingValueMinorUnits = 0;
 
     for (const bucket of sortedBuckets) {
-      const qtyOnHand = bucket.activeLayers.reduce(
-        (sum, layer) => sum.plus(layer.remainingQuantity.baseValue),
-        new Decimal(0)
-      );
-      const valueMinorUnits = bucket.activeLayers.reduce(
-        (sum, layer) => sum + layer.remainingValueMinorUnits,
-        0
-      );
+      const qtyOnHand = bucket.activeLayers
+        .reduce((sum, layer) => sum.plus(layer.remainingQuantity.baseValue), new Decimal(0))
+        .minus(bucket.negativeBalance?.quantity ?? 0);
+      const valueMinorUnits =
+        bucket.activeLayers.reduce((sum, layer) => sum + layer.remainingValueMinorUnits, 0) -
+        (bucket.negativeBalance?.valueMinorUnits ?? 0);
       totalEndingValueMinorUnits += valueMinorUnits;
 
       const weightedAvg = qtyOnHand.isZero()
@@ -291,15 +337,18 @@ export class ValuationEngine {
     const baseSkuCogs = new Map<string, number>();
     const revSkuCogs = new Map<string, number>();
 
+    // ADJUSTMENT lines are excluded so per-SKU COGS matches totals.totalCogsMinorUnits.
+    const cogsOf = (item: ValuationLineItem): number =>
+      item.eventType === 'ADJUSTMENT' ? 0 : item.cogsMinorUnits;
     for (const item of baseline.lineItems) {
       const key = bucketKey(item.tenantId, item.sku);
       skuKeys.add(key);
-      baseSkuCogs.set(key, (baseSkuCogs.get(key) ?? 0) + item.cogsMinorUnits);
+      baseSkuCogs.set(key, (baseSkuCogs.get(key) ?? 0) + cogsOf(item));
     }
     for (const item of revised.lineItems) {
       const key = bucketKey(item.tenantId, item.sku);
       skuKeys.add(key);
-      revSkuCogs.set(key, (revSkuCogs.get(key) ?? 0) + item.cogsMinorUnits);
+      revSkuCogs.set(key, (revSkuCogs.get(key) ?? 0) + cogsOf(item));
     }
 
     const baseBalances = new Map(
@@ -488,7 +537,6 @@ export class ValuationEngine {
     });
 
     const bucket = getOrCreateBucket(event.tenantId, event.sku, qty.baseUnit);
-    bucket.activeLayers.push(layer);
 
     recordAudit({
       timestampUtc: occurredAtUtc,
@@ -501,6 +549,11 @@ export class ValuationEngine {
       message: `Ingested receipt layer "${layer.layerId}" for ${qty.baseValueString} ${qty.baseUnit} @ ${event.unitCostMinorUnits} ${policy.currency} (total ${totalCostMinorUnits})`
     });
 
+    const settlement = this.settleNegativeBalance(
+      bucket, layer, policy, event.eventId, occurredAtUtc, timezone, recordAudit
+    );
+    this.placeInflowLayer(bucket, settlement.layer);
+
     return {
       eventId: event.eventId,
       eventType: 'RECEIPT',
@@ -510,7 +563,7 @@ export class ValuationEngine {
       timezone,
       quantityBase: qty.baseValueString,
       baseUnit: qty.baseUnit,
-      cogsMinorUnits: 0,
+      cogsMinorUnits: settlement.varianceMinorUnits,
       receiptValueMinorUnits: totalCostMinorUnits,
       depletions: [],
       createdLayerId: layer.layerId
@@ -534,23 +587,18 @@ export class ValuationEngine {
     }
 
     const bucket = getOrCreateBucket(event.tenantId, event.sku, qty.baseUnit);
-    const allocation = this.allocator.allocate(bucket.activeLayers, qty, policy, {
-      tenantId: event.tenantId,
-      sku: event.sku,
-      occurredAtUtc,
-      timezone
-    });
-
-    bucket.activeLayers = [...allocation.updatedLayers];
-    for (const archived of allocation.depletedArchive) {
-      bucket.archivedLayers.set(archived.layerId, archived);
-    }
-    const lastDep = allocation.depletions[allocation.depletions.length - 1];
-    if (lastDep) {
-      bucket.lastDepletedUnitCostMinorUnits = lastDep.unitCostMinorUnits;
-    }
+    const allocation = this.allocateFromBucket(
+      bucket,
+      qty,
+      policy,
+      { tenantId: event.tenantId, sku: event.sku, occurredAtUtc, timezone },
+      true,
+      event.eventId,
+      recordAudit
+    );
 
     for (const dep of allocation.depletions) {
+      if (isNegativeBalanceLayerId(dep.layerId)) continue;
       recordAudit({
         timestampUtc: occurredAtUtc,
         timezone,
@@ -616,13 +664,6 @@ export class ValuationEngine {
         event.unitCostMinorUnits
       );
 
-      if (existingActive) {
-        bucket.activeLayers[activeIdx] = restoredLayer;
-      } else {
-        bucket.archivedLayers.delete(event.targetLayerId);
-        bucket.activeLayers.push(restoredLayer);
-      }
-
       recordAudit({
         timestampUtc: occurredAtUtc,
         timezone,
@@ -634,6 +675,19 @@ export class ValuationEngine {
         message: `Restored ${qty.baseValueString} ${qty.baseUnit} back to layer "${restoredLayer.layerId}" (+${restoredValueMinorUnits} ${policy.currency})`
       });
 
+      let restoreVarianceMinorUnits = 0;
+      if (existingActive) {
+        // A SKU with active layers never carries a negative balance (inflows settle it first).
+        bucket.activeLayers[activeIdx] = restoredLayer;
+      } else {
+        bucket.archivedLayers.delete(event.targetLayerId);
+        const settlement = this.settleNegativeBalance(
+          bucket, restoredLayer, policy, event.eventId, occurredAtUtc, timezone, recordAudit
+        );
+        this.placeInflowLayer(bucket, settlement.layer);
+        restoreVarianceMinorUnits = settlement.varianceMinorUnits;
+      }
+
       return {
         eventId: event.eventId,
         eventType: 'RETURN',
@@ -643,7 +697,7 @@ export class ValuationEngine {
         timezone,
         quantityBase: qty.baseValueString,
         baseUnit: qty.baseUnit,
-        cogsMinorUnits: 0,
+        cogsMinorUnits: restoreVarianceMinorUnits,
         receiptValueMinorUnits: restoredValueMinorUnits,
         depletions: [],
         createdLayerId: restoredLayer.layerId
@@ -686,8 +740,6 @@ export class ValuationEngine {
       }
     });
 
-    bucket.activeLayers.push(newLayer);
-
     recordAudit({
       timestampUtc: occurredAtUtc,
       timezone,
@@ -699,6 +751,11 @@ export class ValuationEngine {
       message: `Created return layer "${newLayer.layerId}" for ${qty.baseValueString} ${qty.baseUnit} @ ${unitCostMinorUnits} ${policy.currency}`
     });
 
+    const settlement = this.settleNegativeBalance(
+      bucket, newLayer, policy, event.eventId, occurredAtUtc, timezone, recordAudit
+    );
+    this.placeInflowLayer(bucket, settlement.layer);
+
     return {
       eventId: event.eventId,
       eventType: 'RETURN',
@@ -708,7 +765,7 @@ export class ValuationEngine {
       timezone,
       quantityBase: qty.baseValueString,
       baseUnit: qty.baseUnit,
-      cogsMinorUnits: 0,
+      cogsMinorUnits: settlement.varianceMinorUnits,
       receiptValueMinorUnits: totalCostMinorUnits,
       depletions: [],
       createdLayerId: newLayer.layerId
@@ -763,8 +820,6 @@ export class ValuationEngine {
         }
       });
 
-      bucket.activeLayers.push(adjLayer);
-
       recordAudit({
         timestampUtc: occurredAtUtc,
         timezone,
@@ -776,6 +831,11 @@ export class ValuationEngine {
         message: `Positive adjustment +${absQty.baseValueString} ${absQty.baseUnit} into "${adjLayer.layerId}" (${totalCostMinorUnits} ${policy.currency})`
       });
 
+      const settlement = this.settleNegativeBalance(
+        bucket, adjLayer, policy, event.eventId, occurredAtUtc, timezone, recordAudit
+      );
+      this.placeInflowLayer(bucket, settlement.layer);
+
       return {
         eventId: event.eventId,
         eventType: 'ADJUSTMENT',
@@ -785,25 +845,24 @@ export class ValuationEngine {
         timezone,
         quantityBase: absQty.baseValueString,
         baseUnit: absQty.baseUnit,
-        cogsMinorUnits: 0,
+        cogsMinorUnits: settlement.varianceMinorUnits,
         receiptValueMinorUnits: totalCostMinorUnits,
         depletions: [],
         createdLayerId: adjLayer.layerId
       };
     }
 
-    // Negative adjustment -> deplete via active policy
-    const allocation = this.allocator.allocate(bucket.activeLayers, absQty, policy, {
-      tenantId: event.tenantId,
-      sku: event.sku,
-      occurredAtUtc,
-      timezone
-    });
-
-    bucket.activeLayers = [...allocation.updatedLayers];
-    for (const archived of allocation.depletedArchive) {
-      bucket.archivedLayers.set(archived.layerId, archived);
-    }
+    // Negative adjustment -> deplete via active policy. Shrink does not update the
+    // last-depleted cost used to price returns.
+    const allocation = this.allocateFromBucket(
+      bucket,
+      absQty,
+      policy,
+      { tenantId: event.tenantId, sku: event.sku, occurredAtUtc, timezone },
+      false,
+      event.eventId,
+      recordAudit
+    );
 
     recordAudit({
       timestampUtc: occurredAtUtc,
@@ -830,5 +889,183 @@ export class ValuationEngine {
       depletions: allocation.depletions,
       createdLayerId: null
     };
+  }
+
+  /**
+   * Depletes `requested` from a bucket via the active policy and applies the result.
+   * Under allowNegativeInventory, any quantity beyond what is on hand is issued at the
+   * SKU's last known unit cost and carried as a negative balance until an inflow settles it.
+   */
+  private allocateFromBucket(
+    bucket: TenantSkuBucket,
+    requested: Quantity,
+    policy: ValuationPolicyConfig,
+    context: AllocationContext,
+    updateLastDepletedCost: boolean,
+    eventId: string,
+    recordAudit: AuditRecorder
+  ): BucketAllocation {
+    const available = bucket.activeLayers.reduce(
+      (sum, layer) => sum.plus(layer.remainingQuantity.baseValue),
+      new Decimal(0)
+    );
+
+    if (!policy.allowNegativeInventory || available.gte(requested.baseValue)) {
+      const allocation = this.allocator.allocate(bucket.activeLayers, requested, policy, context);
+      this.applyAllocation(bucket, allocation, updateLastDepletedCost);
+      return allocation;
+    }
+
+    const depletions: LayerDepletionRecord[] = [];
+    let totalCostMinorUnits = 0;
+    let lastUnitCostInThisAllocation: number | null = null;
+
+    if (available.gt(0)) {
+      const allocation = this.allocator.allocate(
+        bucket.activeLayers,
+        Quantity.fromBase(available, requested.baseUnit),
+        policy,
+        context
+      );
+      this.applyAllocation(bucket, allocation, updateLastDepletedCost);
+      depletions.push(...allocation.depletions);
+      totalCostMinorUnits += allocation.totalCostMinorUnits;
+      lastUnitCostInThisAllocation =
+        allocation.depletions[allocation.depletions.length - 1]?.unitCostMinorUnits ?? null;
+    }
+
+    const unitCostMinorUnits =
+      lastUnitCostInThisAllocation ??
+      bucket.lastDepletedUnitCostMinorUnits ??
+      bucket.lastInflowUnitCostMinorUnits;
+    if (unitCostMinorUnits === null) {
+      throw new DomainInvariantError(
+        'NEGATIVE_INVENTORY_NO_COST_BASIS',
+        `Cannot issue tenant "${context.tenantId}" SKU "${context.sku}" below zero for event "${eventId}": no cost basis (the SKU has no prior receipts or depletions)`,
+        { tenantId: context.tenantId, sku: context.sku, eventId }
+      );
+    }
+
+    const shortfall = requested.baseValue.minus(available);
+    const shortfallValueMinorUnits = Money.roundDecimalToMinorUnits(
+      new Decimal(unitCostMinorUnits).mul(shortfall),
+      policy.roundingMode
+    );
+    const nextQuantity = (bucket.negativeBalance?.quantity ?? new Decimal(0)).plus(shortfall);
+    bucket.negativeBalance = {
+      quantity: nextQuantity,
+      valueMinorUnits: (bucket.negativeBalance?.valueMinorUnits ?? 0) + shortfallValueMinorUnits
+    };
+
+    const layerId = negativeBalanceLayerId(context.tenantId, context.sku);
+    depletions.push({
+      layerId,
+      quantityDepleted: shortfall.toFixed(),
+      baseUnit: requested.baseUnit,
+      unitCostMinorUnits,
+      totalCostMinorUnits: shortfallValueMinorUnits,
+      remainingQuantityAfter: nextQuantity.neg().toFixed(),
+      partialSplit: false,
+      lotNumber: null,
+      expiresAt: null
+    });
+    totalCostMinorUnits += shortfallValueMinorUnits;
+
+    recordAudit({
+      timestampUtc: context.occurredAtUtc,
+      timezone: context.timezone,
+      eventId,
+      tenantId: context.tenantId,
+      sku: context.sku,
+      action: 'NEGATIVE_INVENTORY_ISSUED',
+      layerId,
+      message: `Issued ${shortfall.toFixed()} ${requested.baseUnit} beyond on-hand stock at provisional cost ${unitCostMinorUnits} ${policy.currency} (${shortfallValueMinorUnits}); balance now -${nextQuantity.toFixed()}`
+    });
+
+    return { depletions, totalCostMinorUnits };
+  }
+
+  private applyAllocation(
+    bucket: TenantSkuBucket,
+    allocation: AllocationResult,
+    updateLastDepletedCost: boolean
+  ): void {
+    bucket.activeLayers = [...allocation.updatedLayers];
+    for (const archived of allocation.depletedArchive) {
+      bucket.archivedLayers.set(archived.layerId, archived);
+    }
+    const lastDep = allocation.depletions[allocation.depletions.length - 1];
+    if (updateLastDepletedCost && lastDep) {
+      bucket.lastDepletedUnitCostMinorUnits = lastDep.unitCostMinorUnits;
+    }
+  }
+
+  /**
+   * Uses a new or restored inflow layer to settle any negative balance on the bucket.
+   * The settled units leave the layer at the layer's cost; the difference from their
+   * provisional cost is returned as a variance for the settling line.
+   */
+  private settleNegativeBalance(
+    bucket: TenantSkuBucket,
+    layer: CostLayer,
+    policy: ValuationPolicyConfig,
+    eventId: string,
+    occurredAtUtc: string,
+    timezone: string,
+    recordAudit: AuditRecorder
+  ): InflowSettlement {
+    bucket.lastInflowUnitCostMinorUnits = layer.unitCost.minorUnits;
+    const negative = bucket.negativeBalance;
+    if (!negative || layer.isDepleted()) {
+      return { layer, varianceMinorUnits: 0 };
+    }
+
+    const covered = Decimal.min(negative.quantity, layer.remainingQuantity.baseValue);
+    const { depletion, remainingLayer } = layer.deplete(
+      Quantity.fromBase(covered, layer.baseUnit),
+      policy.roundingMode
+    );
+    const settlesAll = covered.eq(negative.quantity);
+    const clearedProvisionalMinorUnits = settlesAll
+      ? negative.valueMinorUnits
+      : Money.roundDecimalToMinorUnits(
+          covered.div(negative.quantity).mul(negative.valueMinorUnits),
+          policy.roundingMode
+        );
+    bucket.negativeBalance = settlesAll
+      ? null
+      : {
+          quantity: negative.quantity.minus(covered),
+          valueMinorUnits: negative.valueMinorUnits - clearedProvisionalMinorUnits
+        };
+    const varianceMinorUnits = depletion.totalCostMinorUnits - clearedProvisionalMinorUnits;
+
+    recordAudit({
+      timestampUtc: occurredAtUtc,
+      timezone,
+      eventId,
+      tenantId: bucket.tenantId,
+      sku: bucket.sku,
+      action: 'NEGATIVE_BALANCE_SETTLED',
+      layerId: layer.layerId,
+      message: `Settled ${covered.toFixed()} ${layer.baseUnit} of negative balance from "${layer.layerId}" at ${depletion.totalCostMinorUnits} vs provisional ${clearedProvisionalMinorUnits} ${policy.currency} (variance ${varianceMinorUnits})`,
+      details: {
+        settledQuantity: covered.toFixed(),
+        actualCostMinorUnits: depletion.totalCostMinorUnits,
+        provisionalCostMinorUnits: clearedProvisionalMinorUnits,
+        varianceMinorUnits,
+        remainingNegativeQuantity: bucket.negativeBalance?.quantity.toFixed() ?? '0'
+      }
+    });
+
+    return { layer: remainingLayer, varianceMinorUnits };
+  }
+
+  private placeInflowLayer(bucket: TenantSkuBucket, layer: CostLayer): void {
+    if (layer.isDepleted()) {
+      bucket.archivedLayers.set(layer.layerId, layer);
+    } else {
+      bucket.activeLayers.push(layer);
+    }
   }
 }

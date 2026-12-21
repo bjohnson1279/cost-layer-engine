@@ -22,6 +22,19 @@ All allocation policies are dispatched through a data-driven `POLICY_REGISTRY` r
 - **Zero Penny Drift on Full Depletion:** Each `CostLayer` tracks both `unitCostMinorUnits` and exact `remainingValueMinorUnits`. When a layer (or weighted-average pool) is fully depleted, the engine consumes the exact `remainingValueMinorUnits`, ensuring:
   $$\text{Opening Value} + \text{Receipts} + \text{Returns} + \text{Net Adjustments} = \text{COGS} + \text{Ending Inventory Value}$$
 
+### How each movement feeds the totals
+
+| Movement | `totals` field | Notes |
+| --- | --- | --- |
+| `RECEIPT` | `totalReceiptsMinorUnits` | Full receipt value. |
+| `ISSUE` | `totalCogsMinorUnits` | Depleted layer value. |
+| `RETURN` | `totalReturnsMinorUnits` | Restored or new-layer value. |
+| `ADJUSTMENT` | `totalAdjustmentsMinorUnits` | Net: positive adjustments add value, negative adjustments (shrink) subtract it. Shrink is **not** included in `totalCogsMinorUnits`. On the line item, removed value still appears in `cogsMinorUnits`. |
+| `KIT_BUILD` | `totalReceiptsMinorUnits` | **Assembly overhead only.** Component cost moves from the component SKUs into the kit layer and is not new value. The line item's `receiptValueMinorUnits` still shows the full rolled-up kit value. |
+| Negative-balance settlement variance | `totalCogsMinorUnits` (or `totalAdjustmentsMinorUnits` when the settling movement is an `ADJUSTMENT`) | See section 6. |
+
+`totals` has no opening-value field; compute it from the `openingLayers` you supplied (sum of `remainingValueMinorUnits`).
+
 ## 3. Returns & Restocks
 
 - `RETURN_TO_LAYER`: Restores returned units back into the original cost layer (`targetLayerId`), preserving its original receipt timestamp and unit cost.
@@ -35,3 +48,14 @@ All allocation policies are dispatched through a data-driven `POLICY_REGISTRY` r
 
 - All event and layer timestamps must be ISO-8601 UTC (`...Z`) accompanied by an explicit IANA timezone identifier (e.g., `America/Denver`, `UTC`).
 - Every calculation produces deterministic SHA-256 `correlationId` and `statementId` digests over canonicalized JSON payloads, enabling idempotent recalculation and auditable retroactive diffs (`POST /api/v1/valuations/diff`).
+
+## 6. Negative Inventory (`allowNegativeInventory`)
+
+Off by default: an `ISSUE`, negative `ADJUSTMENT`, or kit component that needs more than is on hand throws `INSUFFICIENT_STOCK`.
+
+When `allowNegativeInventory: true`:
+
+- All on-hand layers are depleted by the active policy first. The remaining **shortfall** is issued at a provisional unit cost: the last cost depleted in the same movement, otherwise the SKU's last depleted cost, otherwise the cost of the last layer that entered the SKU. If the SKU has no cost history at all, the movement is rejected with `NEGATIVE_INVENTORY_NO_COST_BASIS`.
+- The shortfall appears as a depletion from the synthetic layer `NEGATIVE:<tenantId>:<sku>` and is carried as a negative balance. The SKU's ending `quantityOnHand` and `totalValueMinorUnits` are negative; its `layers` list is empty.
+- The next inflow for that SKU (`RECEIPT`, `RETURN`, positive `ADJUSTMENT`, or `KIT_BUILD` of that SKU) settles the negative balance first, at the inflow layer's own cost. The difference between that actual cost and the provisional cost is a **variance**, reported in the settling line's `cogsMinorUnits` and in `totalCogsMinorUnits` (or net adjustments, for an `ADJUSTMENT`). Any units left over stay in the inflow layer. A `NEGATIVE_BALANCE_SETTLED` audit entry records the quantities and amounts.
+- Opening layers cannot express a negative balance; carry one forward by replaying the originating movements.
