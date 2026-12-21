@@ -16,6 +16,9 @@ All allocation policies are dispatched through a data-driven `POLICY_REGISTRY` r
 ## 2. Monetary Precision & Rounding Conservation
 
 - All monetary values are represented as **safe integer minor units** (`minorUnits`, e.g., cents for `USD`) paired with an explicit 3-letter ISO-4217 currency code.
+- **Unit costs** (`unitCostMinorUnits`, `weightedAverageUnitCostMinorUnits`) may be fractional minor units with up to 6 decimal places, e.g. `0.3` for a screw costing 0.3 cents. Extended amounts (unit cost × quantity, layer values, COGS, totals) are always whole minor units. Derived unit costs (averages, kit unit cost) are rounded to 6 places with the policy's rounding mode.
+- **Receipt totals:** when a `RECEIPT` gives both `unitCostMinorUnits` and `totalCostMinorUnits`, the total is used as the layer value, and it must divide back to the unit cost within half of the unit cost's last decimal place (e.g. 3 units for 100 may be quoted as `33` or `33.3333`, but not `33.4`). Otherwise the receipt is rejected with `RECEIPT_COST_MISMATCH`.
+- **Positive adjustments without a cost** use the SKU's last depleted unit cost, else the cost of the last layer received. If the SKU has no cost history the adjustment is rejected with `MISSING_ADJUSTMENT_UNIT_COST`; pass `unitCostMinorUnits: 0` to add stock at no cost deliberately.
 - Intermediate fractional calculations use `decimal.js` with explicit rounding mode configuration:
   - `HALF_EVEN` (banker's rounding — reduces cumulative rounding bias).
   - `HALF_UP` (commercial half-up rounding).
@@ -37,7 +40,7 @@ All allocation policies are dispatched through a data-driven `POLICY_REGISTRY` r
 
 ## 3. Returns & Restocks
 
-Under `WEIGHTED_AVERAGE`, a layer's `unitCostMinorUnits` stays its original receipt cost, while its `remainingValueMinorUnits` carries the moving-average value. `RETURN_TO_LAYER` restores at the layer's original receipt cost unless the return supplies `unitCostMinorUnits`.
+Under `WEIGHTED_AVERAGE`, a layer's `unitCostMinorUnits` stays its original receipt cost. Value belongs to the pool: in ending balances the pool value is spread across the active layers by quantity, so every unit on hand carries the current moving-average cost. `RETURN_TO_LAYER` restores at the layer's original receipt cost unless the return supplies `unitCostMinorUnits`.
 
 - `RETURN_TO_LAYER`: Restores returned units back into the original cost layer (`targetLayerId`), preserving its original receipt timestamp and unit cost.
 - `NEW_LAYER`: Creates a new cost layer at the return's UTC timestamp using the explicit `unitCostMinorUnits` (or the most recently depleted unit cost if omitted).
@@ -63,3 +66,7 @@ When `allowNegativeInventory: true`:
 - The shortfall appears as a depletion from the synthetic layer `NEGATIVE:<tenantId>:<sku>` and is carried as a negative balance. The SKU's ending `quantityOnHand` and `totalValueMinorUnits` are negative; its `layers` list is empty.
 - The next inflow for that SKU (`RECEIPT`, `RETURN`, positive `ADJUSTMENT`, or `KIT_BUILD` of that SKU) settles the negative balance first, at the inflow layer's own cost. The difference between that actual cost and the provisional cost is a **variance**, reported in the settling line's `cogsMinorUnits` and in `totalCogsMinorUnits` (or net adjustments, for an `ADJUSTMENT`). Any units left over stay in the inflow layer. A `NEGATIVE_BALANCE_SETTLED` audit entry records the quantities and amounts.
 - Opening layers cannot express a negative balance; carry one forward by replaying the originating movements.
+
+## 7. Performance
+
+Each SKU's active layers are kept in the policy's draw order with running quantity and value totals. An issue touches only the layers it draws from, so processing time grows roughly linearly with the number of events even when a SKU has tens of thousands of open layers (40,000 events against ~20,000 open layers run in under a second on a laptop for every method).

@@ -25,17 +25,20 @@ import {
 import { AuditEntry } from '../value-objects/AuditEntry.js';
 import { CostLayer } from '../value-objects/CostLayer.js';
 import { Money } from '../value-objects/Money.js';
+import { assertValidUnitCost, roundUnitCost } from '../value-objects/UnitCost.js';
 import { Quantity } from '../value-objects/Quantity.js';
 import { ValuationPolicyConfig } from '../value-objects/ValuationPolicyConfig.js';
 import { KitValuationService } from './KitValuationService.js';
 import { LayerAllocator } from './LayerAllocator.js';
+import { LayerBook } from './LayerBook.js';
 import type { AllocationContext, AllocationResult } from './PolicyRegistry.js';
 
 interface TenantSkuBucket {
   readonly tenantId: string;
   readonly sku: string;
   readonly baseUnit: string;
-  activeLayers: CostLayer[];
+  /** Active layers in policy draw order, with running totals. */
+  readonly book: LayerBook;
   archivedLayers: Map<string, CostLayer>;
   lastDepletedUnitCostMinorUnits: number | null;
   /** Unit cost of the most recent layer that entered this bucket (cost basis fallback for negative inventory). */
@@ -110,7 +113,7 @@ export class ValuationEngine {
         tenantId,
         sku,
         baseUnit: (baseUnit ?? policy.getBaseUnitForSku(sku)).trim().toUpperCase(),
-        activeLayers: [],
+        book: new LayerBook(policy, (layers, qty, p, ctx) => this.allocator.allocate(layers, qty, p, ctx)),
         archivedLayers: new Map(),
         lastDepletedUnitCostMinorUnits: null,
         lastInflowUnitCostMinorUnits: null,
@@ -198,7 +201,7 @@ export class ValuationEngine {
         const result = this.kitService.buildKit(
           event,
           occurredAtUtc,
-          (tenantId, sku) => getOrCreateBucket(tenantId, sku).activeLayers,
+          (tenantId, sku) => getOrCreateBucket(tenantId, sku).book.layersWithValues(),
           policy,
           (componentSku, quantity) =>
             this.allocateFromBucket(
@@ -269,17 +272,14 @@ export class ValuationEngine {
     let totalEndingValueMinorUnits = 0;
 
     for (const bucket of sortedBuckets) {
-      const qtyOnHand = bucket.activeLayers
-        .reduce((sum, layer) => sum.plus(layer.remainingQuantity.baseValue), new Decimal(0))
-        .minus(bucket.negativeBalance?.quantity ?? 0);
+      const qtyOnHand = bucket.book.quantity.minus(bucket.negativeBalance?.quantity ?? 0);
       const valueMinorUnits =
-        bucket.activeLayers.reduce((sum, layer) => sum + layer.remainingValueMinorUnits, 0) -
-        (bucket.negativeBalance?.valueMinorUnits ?? 0);
+        bucket.book.valueMinorUnits - (bucket.negativeBalance?.valueMinorUnits ?? 0);
       totalEndingValueMinorUnits += valueMinorUnits;
 
       const weightedAvg = qtyOnHand.isZero()
         ? 0
-        : Money.roundDecimalToMinorUnits(
+        : roundUnitCost(
             new Decimal(valueMinorUnits).div(qtyOnHand),
             policy.roundingMode
           );
@@ -292,7 +292,7 @@ export class ValuationEngine {
         totalValueMinorUnits: valueMinorUnits,
         weightedAverageUnitCostMinorUnits: weightedAvg,
         currency: policy.currency,
-        layers: bucket.activeLayers.map((l) => l.toSnapshot())
+        layers: bucket.book.layersWithValues().map((l) => l.toSnapshot())
       });
     }
 
@@ -516,12 +516,31 @@ export class ValuationEngine {
       );
     }
 
-    const totalCostMinorUnits =
-      event.totalCostMinorUnits ??
-      Money.roundDecimalToMinorUnits(
-        new Decimal(event.unitCostMinorUnits).mul(qty.baseValue),
+    const unitCostMinorUnits = assertValidUnitCost(
+      event.unitCostMinorUnits,
+      `RECEIPT "${event.eventId}" unitCostMinorUnits`
+    );
+    let totalCostMinorUnits: number;
+    if (event.totalCostMinorUnits === undefined) {
+      totalCostMinorUnits = Money.roundDecimalToMinorUnits(
+        new Decimal(unitCostMinorUnits).mul(qty.baseValue),
         policy.roundingMode
       );
+    } else {
+      totalCostMinorUnits = Money.fromMinorUnits(event.totalCostMinorUnits, policy.currency).minorUnits;
+      // The quoted unit cost must be the total divided by quantity, rounded to the
+      // precision the unit cost was given in.
+      const unitCost = new Decimal(unitCostMinorUnits);
+      const tolerance = new Decimal(0.5).div(new Decimal(10).pow(unitCost.decimalPlaces()));
+      const perUnit = new Decimal(totalCostMinorUnits).div(qty.baseValue);
+      if (totalCostMinorUnits < 0 || perUnit.minus(unitCost).abs().gt(tolerance)) {
+        throw new DomainInvariantError(
+          'RECEIPT_COST_MISMATCH',
+          `RECEIPT "${event.eventId}" totalCostMinorUnits ${totalCostMinorUnits} is ${perUnit.toSignificantDigits(10).toFixed()} per ${qty.baseUnit}, which does not match unitCostMinorUnits ${unitCostMinorUnits}`,
+          { eventId: event.eventId, totalCostMinorUnits, unitCostMinorUnits, quantity: qty.baseValueString }
+        );
+      }
+    }
 
     const layerId = event.layerId?.trim() || `RCPT-${event.eventId}`;
     const layer = CostLayer.create({
@@ -654,8 +673,7 @@ export class ValuationEngine {
     const bucket = getOrCreateBucket(event.tenantId, event.sku, qty.baseUnit);
 
     if (policy.returnRestockStrategy === 'RETURN_TO_LAYER' && event.targetLayerId) {
-      const activeIdx = bucket.activeLayers.findIndex((l) => l.layerId === event.targetLayerId);
-      const existingActive = activeIdx >= 0 ? bucket.activeLayers[activeIdx] : undefined;
+      const existingActive = bucket.book.find(event.targetLayerId);
       const existingArchived = bucket.archivedLayers.get(event.targetLayerId);
       const targetLayer = existingActive ?? existingArchived;
 
@@ -686,7 +704,7 @@ export class ValuationEngine {
       let restoreVarianceMinorUnits = 0;
       if (existingActive) {
         // A SKU with active layers never carries a negative balance (inflows settle it first).
-        bucket.activeLayers[activeIdx] = restoredLayer;
+        bucket.book.replace(restoredLayer);
       } else {
         bucket.archivedLayers.delete(event.targetLayerId);
         const settlement = this.settleNegativeBalance(
@@ -801,7 +819,16 @@ export class ValuationEngine {
 
     if (rawDelta.isPositive()) {
       const unitCostMinorUnits =
-        event.unitCostMinorUnits ?? bucket.lastDepletedUnitCostMinorUnits ?? 0;
+        event.unitCostMinorUnits ??
+        bucket.lastDepletedUnitCostMinorUnits ??
+        bucket.lastInflowUnitCostMinorUnits;
+      if (unitCostMinorUnits === null) {
+        throw new DomainInvariantError(
+          'MISSING_ADJUSTMENT_UNIT_COST',
+          `ADJUSTMENT "${event.eventId}" adds stock to tenant "${event.tenantId}" SKU "${event.sku}" but has no unitCostMinorUnits and the SKU has no cost history; pass unitCostMinorUnits (0 is allowed)`,
+          { eventId: event.eventId, tenantId: event.tenantId, sku: event.sku }
+        );
+      }
       const totalCostMinorUnits = Money.roundDecimalToMinorUnits(
         new Decimal(unitCostMinorUnits).mul(absQty.baseValue),
         policy.roundingMode
@@ -913,13 +940,10 @@ export class ValuationEngine {
     eventId: string,
     recordAudit: AuditRecorder
   ): BucketAllocation {
-    const available = bucket.activeLayers.reduce(
-      (sum, layer) => sum.plus(layer.remainingQuantity.baseValue),
-      new Decimal(0)
-    );
+    const available = bucket.book.quantity;
 
     if (!policy.allowNegativeInventory || available.gte(requested.baseValue)) {
-      const allocation = this.allocator.allocate(bucket.activeLayers, requested, policy, context);
+      const allocation = bucket.book.allocate(requested, context);
       this.applyAllocation(bucket, allocation, updateLastDepletedCost);
       return allocation;
     }
@@ -929,12 +953,7 @@ export class ValuationEngine {
     let lastUnitCostInThisAllocation: number | null = null;
 
     if (available.gt(0)) {
-      const allocation = this.allocator.allocate(
-        bucket.activeLayers,
-        Quantity.fromBase(available, requested.baseUnit),
-        policy,
-        context
-      );
+      const allocation = bucket.book.allocate(Quantity.fromBase(available, requested.baseUnit), context);
       this.applyAllocation(bucket, allocation, updateLastDepletedCost);
       depletions.push(...allocation.depletions);
       totalCostMinorUnits += allocation.totalCostMinorUnits;
@@ -998,7 +1017,6 @@ export class ValuationEngine {
     allocation: AllocationResult,
     updateLastDepletedCost: boolean
   ): void {
-    bucket.activeLayers = [...allocation.updatedLayers];
     for (const archived of allocation.depletedArchive) {
       bucket.archivedLayers.set(archived.layerId, archived);
     }
@@ -1072,7 +1090,7 @@ export class ValuationEngine {
   private placeInflowLayer(bucket: TenantSkuBucket, layer: CostLayer): void {
     if (
       bucket.archivedLayers.has(layer.layerId) ||
-      bucket.activeLayers.some((l) => l.layerId === layer.layerId)
+      bucket.book.has(layer.layerId)
     ) {
       throw new DomainInvariantError(
         'DUPLICATE_LAYER_ID',
@@ -1083,7 +1101,7 @@ export class ValuationEngine {
     if (layer.isDepleted()) {
       bucket.archivedLayers.set(layer.layerId, layer);
     } else {
-      bucket.activeLayers.push(layer);
+      bucket.book.insert(layer);
     }
   }
 }

@@ -1,4 +1,6 @@
+import { Decimal } from 'decimal.js';
 import { z } from 'zod';
+import { MAX_UNIT_COST_DECIMAL_PLACES } from '../domain/value-objects/UnitCost.js';
 
 const utcTimestampSchema = z
   .string()
@@ -11,6 +13,15 @@ const decimalInputSchema = z.union([
     .trim()
     .regex(/^-?\d+(?:\.\d+)?$/, 'Must be a valid finite decimal number')
 ]);
+
+// Unit costs may be fractional minor units (e.g. 0.3 cents), up to 6 decimal places.
+const unitCostSchema = z
+  .number()
+  .finite()
+  .nonnegative()
+  .refine((v) => new Decimal(v).decimalPlaces() <= MAX_UNIT_COST_DECIMAL_PLACES, {
+    message: `Must have at most ${MAX_UNIT_COST_DECIMAL_PLACES} decimal places`
+  });
 
 const currencySchema = z
   .string()
@@ -59,7 +70,7 @@ export const CostLayerSnapshotSchema = z.object({
   originalQuantity: z.string().min(1),
   remainingQuantity: z.string().min(1),
   baseUnit: z.string().trim().min(1),
-  unitCostMinorUnits: z.number().int().nonnegative(),
+  unitCostMinorUnits: unitCostSchema,
   remainingValueMinorUnits: z.number().int().nonnegative(),
   currency: currencySchema,
   metadata: CostLayerMetadataSchema.default({})
@@ -78,7 +89,7 @@ export const ReceiptMovementEventSchema = BaseMovementEventSchema.extend({
   type: z.literal('RECEIPT'),
   quantity: decimalInputSchema,
   unit: z.string().trim().min(1),
-  unitCostMinorUnits: z.number().int().nonnegative(),
+  unitCostMinorUnits: unitCostSchema,
   totalCostMinorUnits: z.number().int().nonnegative().optional(),
   layerId: z.string().trim().min(1).optional(),
   lotNumber: z.string().nullable().optional(),
@@ -97,7 +108,7 @@ export const ReturnMovementEventSchema = BaseMovementEventSchema.extend({
   quantity: decimalInputSchema,
   unit: z.string().trim().min(1),
   targetLayerId: z.string().trim().min(1).optional(),
-  unitCostMinorUnits: z.number().int().nonnegative().optional(),
+  unitCostMinorUnits: unitCostSchema.optional(),
   layerId: z.string().trim().min(1).optional(),
   lotNumber: z.string().nullable().optional(),
   serialNumber: z.string().nullable().optional(),
@@ -108,7 +119,7 @@ export const AdjustmentMovementEventSchema = BaseMovementEventSchema.extend({
   type: z.literal('ADJUSTMENT'),
   quantityDelta: decimalInputSchema,
   unit: z.string().trim().min(1),
-  unitCostMinorUnits: z.number().int().nonnegative().optional(),
+  unitCostMinorUnits: unitCostSchema.optional(),
   reason: z.string().optional(),
   layerId: z.string().trim().min(1).optional(),
   lotNumber: z.string().nullable().optional(),

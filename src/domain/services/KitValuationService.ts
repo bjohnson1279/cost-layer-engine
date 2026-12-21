@@ -7,6 +7,7 @@ import type {
 } from '../types.js';
 import { CostLayer } from '../value-objects/CostLayer.js';
 import { Money } from '../value-objects/Money.js';
+import { roundUnitCost } from '../value-objects/UnitCost.js';
 import type { Quantity } from '../value-objects/Quantity.js';
 import { ValuationPolicyConfig } from '../value-objects/ValuationPolicyConfig.js';
 import { LayerAllocator } from './LayerAllocator.js';
@@ -111,7 +112,7 @@ export class KitValuationService {
     }
 
     const totalBuildValueMinorUnits = componentCostTotal + overhead;
-    const unitCostMinorUnits = Money.roundDecimalToMinorUnits(
+    const unitCostMinorUnits = roundUnitCost(
       new Decimal(totalBuildValueMinorUnits).div(kitQuantity.baseValue),
       policy.roundingMode
     );

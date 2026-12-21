@@ -20,6 +20,9 @@ export function assertValidUtcTimestamp(timestamp: string, fieldName = 'timestam
   return new Date(parsed).toISOString();
 }
 
+/** Zones already confirmed valid; building an Intl.DateTimeFormat per event is costly. */
+const VALID_TIMEZONES = new Set<string>();
+
 export function assertValidIanaTimezone(timezone: string, fieldName = 'timezone'): string {
   if (typeof timezone !== 'string' || timezone.trim().length === 0) {
     throw new InvalidTimestampError(
@@ -27,8 +30,12 @@ export function assertValidIanaTimezone(timezone: string, fieldName = 'timezone'
       { fieldName, value: timezone }
     );
   }
+  if (VALID_TIMEZONES.has(timezone)) {
+    return timezone;
+  }
   try {
     new Intl.DateTimeFormat('en-US', { timeZone: timezone });
+    VALID_TIMEZONES.add(timezone);
   } catch {
     throw new InvalidTimestampError(
       `Field "${fieldName}" is not a valid IANA timezone identifier (received "${timezone}")`,
