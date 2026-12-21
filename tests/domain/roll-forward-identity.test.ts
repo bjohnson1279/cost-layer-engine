@@ -89,8 +89,6 @@ const SCENARIOS: readonly Scenario[] = [
   },
   {
     name: 'returns restored to the original layer',
-    // Weighted average merges receipt layers into a pool, so there is no original layer to return to.
-    methods: ['FIFO', 'LIFO', 'FEFO'],
     events: () => [receipt('A', 1, 10, 100), issue('A', 2, 10), ret('A', 3, 2, { targetLayerId: `RCPT-r-${seq - 1}` })]
   },
   {

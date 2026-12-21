@@ -140,6 +140,37 @@ function compareFefo(a: CostLayer, b: CostLayer, policy: ValuationPolicyConfig):
   return expA === null ? 1 : -1;
 }
 
+/**
+ * Splits a non-negative integer amount across weights so the parts sum exactly to the
+ * amount (largest-remainder method, ties to the earlier weight).
+ */
+function distributeMinorUnits(amount: number, weights: readonly Decimal[]): number[] {
+  const totalWeight = weights.reduce((sum, w) => sum.plus(w), new Decimal(0));
+  if (totalWeight.isZero()) {
+    return weights.map(() => 0);
+  }
+  const raw = weights.map((w) => new Decimal(amount).mul(w).div(totalWeight));
+  const parts = raw.map((r) => r.floor().toNumber());
+  let leftover = amount - parts.reduce((sum, p) => sum + p, 0);
+  const byRemainder = raw
+    .map((r, index) => ({ index, fraction: r.minus(r.floor()) }))
+    .sort((a, b) => b.fraction.comparedTo(a.fraction) || a.index - b.index);
+  for (const { index } of byRemainder) {
+    if (leftover <= 0) break;
+    parts[index] = (parts[index] ?? 0) + 1;
+    leftover -= 1;
+  }
+  return parts;
+}
+
+/**
+ * Moving weighted average that keeps the receipt layers.
+ *
+ * COGS is the average cost of the whole pool times the quantity issued. Quantity is taken
+ * from layers oldest first so lots and expiries stay traceable, and the value left behind is
+ * re-spread across the remaining layers by quantity, so every remaining unit carries the
+ * same average cost. Layer ids are preserved, so returns can target the original layer.
+ */
 function allocateWeightedAverage(
   activeLayers: readonly CostLayer[],
   requested: Quantity,
@@ -169,80 +200,65 @@ function allocateWeightedAverage(
     new Decimal(totalValueMinorUnits).div(totalQtyDec),
     policy.roundingMode
   );
-
   const remainingQtyDec = totalQtyDec.minus(requested.baseValue);
-  const isFullDepletion = remainingQtyDec.isZero();
-
-  const consumedMinorUnits = isFullDepletion
+  const consumedMinorUnits = remainingQtyDec.isZero()
     ? totalValueMinorUnits
     : Money.roundDecimalToMinorUnits(
         requested.baseValue.div(totalQtyDec).mul(totalValueMinorUnits),
         policy.roundingMode
       );
-
   const remainingValueMinorUnits = totalValueMinorUnits - consumedMinorUnits;
-  const poolLayerId = `WAC-POOL:${context.tenantId}:${context.sku}`;
 
-  const depletion: LayerDepletionRecord = {
-    layerId: poolLayerId,
-    quantityDepleted: requested.baseValueString,
-    baseUnit: requested.baseUnit,
-    unitCostMinorUnits: avgUnitCostMinorUnits,
-    totalCostMinorUnits: consumedMinorUnits,
-    remainingQuantityAfter: remainingQtyDec.toFixed(),
-    partialSplit: !isFullDepletion,
-    lotNumber: null,
-    expiresAt: null
-  };
+  // Quantity leaves the oldest layers first.
+  const ordered = [...activeLayers].sort(compareFifo);
+  let stillToTake = requested.baseValue;
+  const takes = ordered.map((layer) => {
+    const take = Decimal.min(stillToTake, layer.remainingQuantity.baseValue);
+    stillToTake = stillToTake.minus(take);
+    return take;
+  });
 
-  if (isFullDepletion) {
-    const emptyPool = CostLayer.create({
-      layerId: poolLayerId,
-      tenantId: context.tenantId,
-      sku: context.sku,
-      receivedAt: context.occurredAtUtc,
-      timezone: context.timezone,
-      originalQuantity: totalQtyDec.toFixed(),
-      remainingQuantity: '0',
-      baseUnit: requested.baseUnit,
-      unitCostMinorUnits: avgUnitCostMinorUnits,
-      remainingValueMinorUnits: 0,
-      currency: policy.currency,
-      metadata: { receiptReference: 'WEIGHTED_AVERAGE_POOL' }
-    });
-    return {
-      depletions: [depletion],
-      totalCostMinorUnits: consumedMinorUnits,
-      updatedLayers: [],
-      depletedArchive: [emptyPool]
-    };
-  }
-
-  const nextAvgUnitCost = Money.roundDecimalToMinorUnits(
-    new Decimal(remainingValueMinorUnits).div(remainingQtyDec),
-    policy.roundingMode
+  const consumedShares = distributeMinorUnits(consumedMinorUnits, takes);
+  const remainingShares = distributeMinorUnits(
+    remainingValueMinorUnits,
+    ordered.map((layer, i) => layer.remainingQuantity.baseValue.minus(takes[i] ?? 0))
   );
 
-  const consolidatedPool = CostLayer.create({
-    layerId: poolLayerId,
-    tenantId: context.tenantId,
-    sku: context.sku,
-    receivedAt: context.occurredAtUtc,
-    timezone: context.timezone,
-    originalQuantity: remainingQtyDec.toFixed(),
-    remainingQuantity: remainingQtyDec.toFixed(),
-    baseUnit: requested.baseUnit,
-    unitCostMinorUnits: nextAvgUnitCost,
-    remainingValueMinorUnits,
-    currency: policy.currency,
-    metadata: { receiptReference: 'WEIGHTED_AVERAGE_POOL' }
+  const depletions: LayerDepletionRecord[] = [];
+  const updatedLayers: CostLayer[] = [];
+  const depletedArchive: CostLayer[] = [];
+
+  ordered.forEach((layer, i) => {
+    const take = takes[i] ?? new Decimal(0);
+    const keptValue = remainingShares[i] ?? 0;
+    let next = layer;
+    if (take.gt(0)) {
+      next = layer.deplete(Quantity.fromBase(take, requested.baseUnit), policy.roundingMode).remainingLayer;
+      depletions.push({
+        layerId: layer.layerId,
+        quantityDepleted: take.toFixed(),
+        baseUnit: requested.baseUnit,
+        unitCostMinorUnits: avgUnitCostMinorUnits,
+        totalCostMinorUnits: consumedShares[i] ?? 0,
+        remainingQuantityAfter: next.remainingQuantityString,
+        partialSplit: !next.isDepleted(),
+        lotNumber: layer.metadata.lotNumber ?? null,
+        expiresAt: layer.metadata.expiresAt ?? null
+      });
+    }
+    next = next.withRemainingValue(next.isDepleted() ? 0 : keptValue);
+    if (next.isDepleted()) {
+      depletedArchive.push(next);
+    } else {
+      updatedLayers.push(next);
+    }
   });
 
   return {
-    depletions: [depletion],
+    depletions,
     totalCostMinorUnits: consumedMinorUnits,
-    updatedLayers: [consolidatedPool],
-    depletedArchive: []
+    updatedLayers,
+    depletedArchive
   };
 }
 
@@ -284,7 +300,7 @@ export const POLICY_REGISTRY: Readonly<Record<ValuationMethod, PolicyStrategy>> 
     descriptor: {
       method: 'WEIGHTED_AVERAGE',
       name: 'Moving Weighted Average',
-      description: 'Pools active cost layers and allocates COGS at the moving weighted average unit cost.',
+      description: 'Allocates COGS at the moving weighted average unit cost of all active layers, drawing quantity from the oldest layers and keeping lot and expiry traceability.',
       mode: 'POOLED_AVERAGE',
       supportsExpiryOrdering: false
     },
