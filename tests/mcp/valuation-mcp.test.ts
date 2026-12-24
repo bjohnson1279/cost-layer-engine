@@ -864,4 +864,32 @@ describe('Cost Layer Engine MCP Server (in-memory transport)', () => {
     expect(diff.structuredContent).toMatchObject({ writeDownDeltaMinor: 40, endingInventoryDeltaMinor: -40 });
     expect((diff.content as Array<{ text: string }>)[0]!.text).toContain('WriteDownDelta=40 minor units');
   });
+
+  it('closes a period, and counts the layers of a previous close against the limit', async () => {
+    const policy = { policyId: 'p', method: 'FIFO' as const, currency: 'USD', roundingMode: 'HALF_EVEN' as const };
+    const period = { periodId: '2026-01', closesAt: '2026-02-01T00:00:00Z' };
+    const receipts = (count: number) =>
+      Array.from({ length: count }, (_, i) => ({
+        eventId: `r${i}`, type: 'RECEIPT' as const, tenantId: 't-pc', sku: 'SKU-A', timezone: 'UTC',
+        occurredAt: '2026-01-01T00:00:00.000Z', quantity: 1, unit: 'EA', unitCostMinorUnits: 100
+      }));
+    const close = (count: number) =>
+      client.callTool({
+        name: 'simulate_cost_layer_valuation',
+        arguments: { policy, period, events: receipts(count) }
+      });
+    const open = (previousClose: unknown) =>
+      client.callTool({ name: 'simulate_cost_layer_valuation', arguments: { policy, previousClose, events: [] } });
+
+    const jan = await close(2);
+    expect((jan.content as Array<{ text: string }>)[0]!.text).toContain('Closed period "2026-01"');
+    const small = (jan.structuredContent as { periodClose: unknown }).periodClose;
+    expect((await open(small)).structuredContent).toMatchObject({ endingInventoryMinor: 200 });
+
+    // The test server allows 25 opening layers.
+    const large = calculateValuation({ policy, openingLayers: [], period, events: receipts(26) }).periodClose;
+    const rejected = await open(large);
+    expect(rejected.isError).toBe(true);
+    expect((rejected.content as Array<{ text: string }>)[0]!.text).toContain('BATCH_LIMIT_EXCEEDED');
+  });
 });

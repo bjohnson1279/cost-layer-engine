@@ -8,7 +8,8 @@ import {
   IssueMovementEventSchema,
   KitBuildMovementEventSchema,
   ReceiptMovementEventSchema,
-  ValuationPolicyConfigSchema
+  ValuationPolicyConfigSchema,
+  type CalculateValuationRequest
 } from '../../application/schemas.js';
 import type { MovementEvent } from '../../domain/types.js';
 import {
@@ -47,6 +48,14 @@ const READ_ONLY_ANNOTATIONS = Object.freeze({
   readOnlyHint: true,
   destructiveHint: false
 });
+
+/** Opening layers given directly or inside a previous close. */
+function openingLayerCount({ openingLayers, previousClose }: CalculateValuationRequest): number {
+  return (previousClose?.balances ?? []).reduce(
+    (sum, b) => sum + b.layers.length + b.soldOutLayers.length,
+    openingLayers.length
+  );
+}
 
 function assertWithinLimits(
   eventCount: number,
@@ -96,7 +105,7 @@ export function registerValuationMcpTools(
     {
       title: 'Simulate Cost Layer Valuation',
       description:
-        'Run a deterministic, stateless cost-layer valuation over opening layers and movement events (RECEIPT, ISSUE, RETURN, ADJUSTMENT, KIT_BUILD, TRANSFER, LANDED_COST, WRITE_DOWN), optionally per warehouse.',
+        'Run a deterministic, stateless cost-layer valuation over opening layers and movement events (RECEIPT, ISSUE, RETURN, ADJUSTMENT, KIT_BUILD, TRANSFER, LANDED_COST, WRITE_DOWN), optionally per warehouse. Give period to close a period, and pass the returned periodClose back unchanged as previousClose to open the next one.',
       inputSchema: CalculateValuationRequestSchema.shape,
       annotations: { ...READ_ONLY_ANNOTATIONS }
     },
@@ -105,7 +114,7 @@ export function registerValuationMcpTools(
         const parsed = CalculateValuationRequestSchema.parse(args);
         assertWithinLimits(
           parsed.events.length,
-          parsed.openingLayers.length,
+          openingLayerCount(parsed),
           limits,
           'simulate_cost_layer_valuation'
         );
@@ -166,13 +175,13 @@ export function registerValuationMcpTools(
         const parsed = DiffValuationMcpRequestSchema.parse(args);
         assertWithinLimits(
           parsed.baseline.events.length,
-          parsed.baseline.openingLayers.length,
+          openingLayerCount(parsed.baseline),
           limits,
           'diff_valuation_scenarios.baseline'
         );
         assertWithinLimits(
           parsed.revised.events.length,
-          parsed.revised.openingLayers.length,
+          openingLayerCount(parsed.revised),
           limits,
           'diff_valuation_scenarios.revised'
         );

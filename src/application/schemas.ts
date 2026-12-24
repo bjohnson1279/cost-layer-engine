@@ -212,11 +212,78 @@ export const MovementEventSchema = z.discriminatedUnion('type', [
   WriteDownMovementEventSchema
 ]);
 
+export const PeriodInputSchema = z
+  .object({
+    periodId: z.string().trim().min(1),
+    closesAt: utcTimestampSchema,
+    keepSoldOutLayersSince: utcTimestampSchema.optional()
+  })
+  .strict();
+
+const PeriodTotalsSchema = z
+  .object({
+    openingValueMinorUnits: z.number().int(),
+    receiptsMinorUnits: z.number().int(),
+    returnsMinorUnits: z.number().int(),
+    adjustmentsMinorUnits: z.number().int(),
+    cogsMinorUnits: z.number().int(),
+    writeDownsMinorUnits: z.number().int(),
+    endingValueMinorUnits: z.number().int()
+  })
+  .strict();
+
+// The engine checks the content against closeId, so this only has to establish the shape.
+export const PeriodCloseSchema = z
+  .object({
+    version: z.literal(1),
+    closeId: z.string().min(1),
+    periodId: z.string().min(1),
+    opensAt: utcTimestampSchema.nullable(),
+    closesAt: utcTimestampSchema,
+    previousCloseId: z.string().nullable(),
+    method: ValuationMethodSchema,
+    currency: currencySchema,
+    rollForward: z.array(
+      PeriodTotalsSchema.extend({
+        tenantId: z.string().min(1),
+        sku: z.string().min(1),
+        warehouseId: warehouseIdSchema.optional(),
+        baseUnit: z.string().min(1),
+        openingQuantity: z.string().min(1),
+        transfersInMinorUnits: z.number().int(),
+        transfersOutMinorUnits: z.number().int(),
+        kitComponentsInMinorUnits: z.number().int(),
+        kitComponentsOutMinorUnits: z.number().int(),
+        endingQuantity: z.string().min(1)
+      }).strict()
+    ),
+    totals: PeriodTotalsSchema,
+    balances: z.array(
+      z
+        .object({
+          tenantId: z.string().min(1),
+          sku: z.string().min(1),
+          warehouseId: warehouseIdSchema.optional(),
+          baseUnit: z.string().min(1),
+          layers: z.array(CostLayerSnapshotSchema),
+          soldOutLayers: z.array(CostLayerSnapshotSchema),
+          negativeBalance: z.object({ quantity: z.string().min(1), valueMinorUnits: z.number().int() }).strict().nullable(),
+          lastIssuedUnitCostMinorUnits: z.number().finite().nullable(),
+          lastInflowUnitCostMinorUnits: z.number().finite().nullable()
+        })
+        .strict()
+    ),
+    layerOrigins: z.array(CostLayerSnapshotSchema)
+  })
+  .strict();
+
 export const CalculateValuationRequestSchema = z.object({
   correlationId: z.string().trim().min(1).optional(),
   policy: ValuationPolicyConfigSchema,
   openingLayers: z.array(CostLayerSnapshotSchema).default([]),
-  events: z.array(MovementEventSchema)
+  events: z.array(MovementEventSchema),
+  previousClose: PeriodCloseSchema.optional(),
+  period: PeriodInputSchema.optional()
 });
 
 export const BatchValuationRequestSchema = z.object({

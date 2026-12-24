@@ -353,4 +353,31 @@ describe('Fastify HTTP API Integration (/api/v1)', () => {
     expect(missing.statusCode).toBe(422);
     expect(missing.json().code).toBe('WRITE_DOWN_STOCK_NOT_FOUND');
   });
+
+  it('closes a period and opens the next one from the close', async () => {
+    const base = { tenantId: 't-pc', sku: 'SKU-A', timezone: 'UTC', quantity: 4, unit: 'EA' };
+    const policy = { policyId: 'p', method: 'FIFO' as const, currency: 'USD', roundingMode: 'HALF_EVEN' as const };
+    const post = (body: unknown) =>
+      app.inject({ method: 'POST', url: '/api/v1/valuations/calculate', payload: body as Record<string, unknown> });
+    const period = { periodId: '2026-01', closesAt: '2026-02-01T00:00:00Z' };
+
+    const jan = await post({
+      policy, period,
+      events: [{ ...base, eventId: 'r1', type: 'RECEIPT', occurredAt: '2026-01-01T00:00:00.000Z', unitCostMinorUnits: 100 }]
+    });
+    expect(jan.statusCode).toBe(200);
+    const previousClose = jan.json().periodClose;
+    expect(previousClose.totals.endingValueMinorUnits).toBe(400);
+
+    const issue = { ...base, eventId: 'i1', type: 'ISSUE', occurredAt: '2026-02-01T00:00:00.000Z' };
+    const feb = await post({ policy, previousClose, events: [issue] });
+    expect(feb.json().totals).toMatchObject({ totalCogsMinorUnits: 400, totalEndingValueMinorUnits: 0 });
+
+    const late = await post({ policy, previousClose, events: [{ ...issue, occurredAt: '2026-01-31T23:59:59.000Z' }] });
+    expect(late.statusCode).toBe(422);
+    expect(late.json().code).toBe('PERIOD_CLOSED');
+
+    expect((await post({ policy, period: { ...period, endsAt: period.closesAt }, events: [] })).statusCode).toBe(400);
+    expect((await post({ policy, previousClose: { ...previousClose, note: 'x' }, events: [] })).statusCode).toBe(400);
+  });
 });
