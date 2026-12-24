@@ -31,6 +31,8 @@ export class CostLayer {
   public readonly unitCost: UnitCost;
   /** Landed cost per unit on top of the purchase cost; negative after a net credit. */
   public readonly landedUnitCostMinorUnits: number;
+  /** Part of the unit cost already written off. */
+  public readonly writeDownUnitCostMinorUnits: number;
   public readonly remainingValue: Money;
   public readonly metadata: CostLayerMetadata;
 
@@ -46,7 +48,8 @@ export class CostLayer {
     remainingValue: Money,
     metadata: CostLayerMetadata,
     warehouseId: string | null,
-    landedUnitCostMinorUnits: number
+    landedUnitCostMinorUnits: number,
+    writeDownUnitCostMinorUnits: number
   ) {
     this.layerId = layerId;
     this.tenantId = tenantId;
@@ -58,6 +61,7 @@ export class CostLayer {
     this.remainingQuantity = remainingQuantity;
     this.unitCost = unitCost;
     this.landedUnitCostMinorUnits = landedUnitCostMinorUnits;
+    this.writeDownUnitCostMinorUnits = writeDownUnitCostMinorUnits;
     this.remainingValue = remainingValue;
     this.metadata = Object.freeze({ ...metadata });
     Object.freeze(this);
@@ -105,6 +109,14 @@ export class CostLayer {
       new Decimal(unitCost.minorUnits).plus(landedUnitCostMinorUnits).toNumber(),
       `Layer "${snapshot.layerId}" unitCostMinorUnits + landedUnitCostMinorUnits`
     );
+    const writeDownUnitCostMinorUnits = assertValidUnitCost(
+      snapshot.writeDownUnitCostMinorUnits ?? 0,
+      `Layer "${snapshot.layerId}" writeDownUnitCostMinorUnits`
+    );
+    assertValidUnitCost(
+      new Decimal(unitCost.minorUnits).plus(landedUnitCostMinorUnits).minus(writeDownUnitCostMinorUnits).toNumber(),
+      `Layer "${snapshot.layerId}" unit cost after writeDownUnitCostMinorUnits`
+    );
     if (remainingValue.isNegative()) {
       throw new DomainInvariantError(
         'NEGATIVE_LAYER_VALUE',
@@ -129,7 +141,8 @@ export class CostLayer {
         expiresAt
       },
       normalizeWarehouseId(snapshot.warehouseId),
-      landedUnitCostMinorUnits
+      landedUnitCostMinorUnits,
+      writeDownUnitCostMinorUnits
     );
   }
 
@@ -140,6 +153,7 @@ export class CostLayer {
     readonly remainingValue?: Money;
     readonly warehouseId?: string | null;
     readonly landedUnitCostMinorUnits?: number;
+    readonly writeDownUnitCostMinorUnits?: number;
   }): CostLayer {
     return new CostLayer(
       this.layerId,
@@ -153,13 +167,17 @@ export class CostLayer {
       changes.remainingValue ?? this.remainingValue,
       this.metadata,
       changes.warehouseId === undefined ? this.warehouseId : changes.warehouseId,
-      changes.landedUnitCostMinorUnits ?? this.landedUnitCostMinorUnits
+      changes.landedUnitCostMinorUnits ?? this.landedUnitCostMinorUnits,
+      changes.writeDownUnitCostMinorUnits ?? this.writeDownUnitCostMinorUnits
     );
   }
 
-  /** Purchase cost plus landed cost, per unit. */
+  /** Purchase cost plus landed cost less write-downs, per unit. */
   public get fullUnitCostMinorUnits(): number {
-    return new Decimal(this.unitCost.minorUnits).plus(this.landedUnitCostMinorUnits).toNumber();
+    return new Decimal(this.unitCost.minorUnits)
+      .plus(this.landedUnitCostMinorUnits)
+      .minus(this.writeDownUnitCostMinorUnits)
+      .toNumber();
   }
 
   public get baseUnit(): string {
@@ -316,20 +334,47 @@ export class CostLayer {
     perUnitMinorUnits: Decimal,
     roundingMode: RoundingMode
   ): CostLayer {
-    return this.withRemainingValue(this.remainingValueMinorUnits + valueMinorUnits).withLandedUnitCost(
+    return this.withRemainingValue(this.remainingValueMinorUnits + valueMinorUnits).withUnitCostChanges(
       perUnitMinorUnits.plus(this.landedUnitCostMinorUnits),
+      this.writeDownUnitCostMinorUnits,
       roundingMode
     );
   }
 
-  /** Sets the landed cost per unit. A credit cannot take the full unit cost below zero. */
-  public withLandedUnitCost(perUnitMinorUnits: Decimal.Value, roundingMode: RoundingMode): CostLayer {
+  /**
+   * Sets the landed cost and the write-down per unit. A credit cannot take the unit cost below
+   * zero, and no more can be written off than the unit cost.
+   */
+  public withUnitCostChanges(
+    landedPerUnitMinorUnits: Decimal.Value,
+    writeDownPerUnitMinorUnits: Decimal.Value,
+    roundingMode: RoundingMode
+  ): CostLayer {
+    const landedUnitCostMinorUnits = Math.max(
+      roundUnitCost(landedPerUnitMinorUnits, roundingMode),
+      0 - this.unitCost.minorUnits
+    );
     return this.copy({
-      landedUnitCostMinorUnits: Math.max(
-        roundUnitCost(perUnitMinorUnits, roundingMode),
-        0 - this.unitCost.minorUnits
+      landedUnitCostMinorUnits,
+      writeDownUnitCostMinorUnits: Math.min(
+        roundUnitCost(writeDownPerUnitMinorUnits, roundingMode),
+        new Decimal(this.unitCost.minorUnits).plus(landedUnitCostMinorUnits).toNumber()
       )
     });
+  }
+
+  /** Takes a write-down off the value on hand and caps the unit cost at `unitValueMinorUnits`. */
+  public withWriteDown(valueMinorUnits: number, unitValueMinorUnits: number): CostLayer {
+    const excess = new Decimal(this.fullUnitCostMinorUnits).minus(unitValueMinorUnits);
+    const next = this.withRemainingValue(this.remainingValueMinorUnits - valueMinorUnits);
+    return excess.lte(0)
+      ? next
+      : next.copy({ writeDownUnitCostMinorUnits: excess.plus(this.writeDownUnitCostMinorUnits).toNumber() });
+  }
+
+  /** The layer as first received, before any write-down. */
+  public withoutWriteDown(): CostLayer {
+    return this.copy({ writeDownUnitCostMinorUnits: 0 });
   }
 
   public toSnapshot(): CostLayerSnapshot {
@@ -345,6 +390,9 @@ export class CostLayer {
       baseUnit: this.baseUnit,
       unitCostMinorUnits: this.unitCost.minorUnits,
       ...(this.landedUnitCostMinorUnits === 0 ? {} : { landedUnitCostMinorUnits: this.landedUnitCostMinorUnits }),
+      ...(this.writeDownUnitCostMinorUnits === 0
+        ? {}
+        : { writeDownUnitCostMinorUnits: this.writeDownUnitCostMinorUnits }),
       remainingValueMinorUnits: this.remainingValue.minorUnits,
       currency: this.currency,
       metadata: { ...this.metadata }

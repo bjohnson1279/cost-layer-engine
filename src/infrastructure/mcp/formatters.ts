@@ -88,12 +88,14 @@ function extractLayerDeltas(ledger: ValuationLedger): readonly LayerDeltaSummary
 
 export function formatValuationLedgerResult(ledger: ValuationLedger): CallToolResult {
   const layerDeltas = extractLayerDeltas(ledger);
+  const writeDowns = ledger.totals.totalWriteDownsMinorUnits;
   const structuredContent: Record<string, unknown> = {
     statementId: ledger.statementId,
     correlationId: ledger.correlationId,
     currency: ledger.currency,
     policy: ledger.policy,
     cogsMinor: ledger.totals.totalCogsMinorUnits,
+    ...(writeDowns === undefined ? {} : { writeDownsMinor: writeDowns }),
     endingInventoryMinor: ledger.totals.totalEndingValueMinorUnits,
     totals: ledger.totals,
     endingBalances: ledger.endingBalances,
@@ -105,6 +107,7 @@ export function formatValuationLedgerResult(ledger: ValuationLedger): CallToolRe
   const summary =
     `Valuation (${ledger.policy.method}/${ledger.currency}) completed. ` +
     `COGS=${ledger.totals.totalCogsMinorUnits} minor units, ` +
+    (writeDowns === undefined ? '' : `WriteDowns=${writeDowns} minor units, `) +
     `EndingInventory=${ledger.totals.totalEndingValueMinorUnits} minor units, ` +
     `LayerDeltas=${layerDeltas.length}, StatementId=${ledger.statementId.slice(0, 12)}.`;
 
@@ -188,6 +191,7 @@ export function formatValuationDiffResult(
     summary: summaryNote
   };
 
+  const writeDownDelta = diff.writeDownDeltaMinorUnits;
   const structuredContent: Record<string, unknown> = {
     diffId: diff.diffId,
     statementId: diff.revisedStatementId,
@@ -198,6 +202,7 @@ export function formatValuationDiffResult(
     cogsMinor: diff.cogsDeltaMinorUnits,
     endingInventoryMinor: diff.endingValueDeltaMinorUnits,
     cogsDeltaMinor: diff.cogsDeltaMinorUnits,
+    ...(writeDownDelta === undefined ? {} : { writeDownDeltaMinor: writeDownDelta }),
     endingInventoryDeltaMinor: diff.endingValueDeltaMinorUnits,
     layerDeltas: [],
     policyDecisionDiff,
@@ -210,6 +215,7 @@ export function formatValuationDiffResult(
   const summary =
     `Valuation diff (${diff.baselineMethod} -> ${diff.revisedMethod}, ${diff.currency}): ` +
     `COGSDelta=${diff.cogsDeltaMinorUnits} minor units, ` +
+    (writeDownDelta === undefined ? '' : `WriteDownDelta=${writeDownDelta} minor units, `) +
     `EndingInventoryDelta=${diff.endingValueDeltaMinorUnits} minor units, ` +
     `PolicyChanged=${diff.policyChanged}, DiffId=${diff.diffId.slice(0, 12)}.`;
 

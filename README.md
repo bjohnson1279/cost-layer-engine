@@ -7,7 +7,7 @@ A pure, deterministic, stateless TypeScript/Node.js cost-layer inventory valuati
 - **Zero infrastructure coupling in `src/domain/`**: No DB, ORM, HTTP, or filesystem imports.
 - **Data-driven valuation policies**: `FIFO`, `LIFO`, `FEFO` (expiry-aware), and `WEIGHTED_AVERAGE` dispatched via `POLICY_REGISTRY`.
 - **Safe monetary arithmetic**: Integer minor units (`minorUnits`) with `decimal.js` (`HALF_EVEN` / `HALF_UP`) and zero penny drift on full depletion.
-- **Full movement lifecycle**: `RECEIPT`, `ISSUE`, `RETURN` (`RETURN_TO_LAYER` vs `NEW_LAYER`), `ADJUSTMENT`, `KIT_BUILD` (component roll-up + assembly overhead), `TRANSFER` between warehouses, and `LANDED_COST` (freight, duty, and other charges).
+- **Full movement lifecycle**: `RECEIPT`, `ISSUE`, `RETURN` (`RETURN_TO_LAYER` vs `NEW_LAYER`), `ADJUSTMENT`, `KIT_BUILD` (component roll-up + assembly overhead), `TRANSFER` between warehouses, `LANDED_COST` (freight, duty, and other charges), and `WRITE_DOWN` to net realizable value.
 - **Warehouses**: Optional `warehouseId` on movements and layers; each warehouse keeps its own layers, average cost, and ending balance.
 - **UoM normalization**: Exact decimal conversion factors per SKU.
 - **Multi-tenant SKU isolation**: Strict `(tenantId, sku, warehouseId)` partitioning.
@@ -106,6 +106,27 @@ Use `LANDED_COST` to add freight, duty, or other charges to stock that was alrea
 ```
 
 Units still on hand take their share into inventory. The share of units already sold goes to COGS. See section 9 of [ACCOUNTING_NOTES.md](./ACCOUNTING_NOTES.md).
+
+### Write-downs
+
+Use `WRITE_DOWN` when stock is worth less than it cost. Give the net realizable value of one base unit, and any stock on hand carried above it is lowered to it:
+
+```ts
+{
+  eventId: 'nrv-1',
+  type: 'WRITE_DOWN',
+  tenantId: 'tenant-1',
+  sku: 'WIDGET-1',
+  occurredAt: '2026-01-31T23:59:59.000Z',
+  timezone: 'America/Denver',
+  warehouseId: 'EAST', // omit for stock that has no warehouse
+  netRealizableUnitValueMinorUnits: 700,
+  layerId: 'RCPT-rcpt-1', // optional: only this layer, e.g. a damaged lot
+  reason: 'Discontinued'
+}
+```
+
+The loss is reported in `totals.totalWriteDownsMinorUnits`, separate from COGS. Values are never written back up. See section 10 of [ACCOUNTING_NOTES.md](./ACCOUNTING_NOTES.md).
 
 ## HTTP API (`/api/v1`)
 

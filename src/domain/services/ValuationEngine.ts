@@ -34,6 +34,7 @@ import { KitValuationService } from './KitValuationService.js';
 import { LandedCostService, type TargetableMovement } from './LandedCostService.js';
 import { LayerAllocator } from './LayerAllocator.js';
 import { LayerBook } from './LayerBook.js';
+import { WriteDownService } from './WriteDownService.js';
 import type { AllocationContext, AllocationResult } from './PolicyRegistry.js';
 import {
   addToCohort,
@@ -79,10 +80,20 @@ function isNegativeBalanceLayerId(layerId: string): boolean {
   return layerId.startsWith(NEGATIVE_BALANCE_LAYER_PREFIX);
 }
 
+function writeDownOf(line: ValuationLineItem): number {
+  return line.writeDown?.writeDownMinorUnits ?? 0;
+}
+
+/** Output fragment that leaves the delta out when neither side has a write-down. */
+function writeDownDeltaField(baseline = 0, revised = 0): { readonly writeDownDeltaMinorUnits?: number } {
+  return baseline === 0 && revised === 0 ? {} : { writeDownDeltaMinorUnits: revised - baseline };
+}
+
 export class ValuationEngine {
   private readonly allocator: LayerAllocator;
   private readonly kitService: KitValuationService;
   private readonly landedCostService = new LandedCostService();
+  private readonly writeDownService = new WriteDownService();
 
   constructor(
     allocator: LayerAllocator = new LayerAllocator(),
@@ -196,6 +207,7 @@ export class ValuationEngine {
     let totalCogsMinorUnits = 0;
     let totalReturnsMinorUnits = 0;
     let totalAdjustmentsMinorUnits = 0;
+    let totalWriteDownsMinorUnits = 0;
 
     // 3. Process events sequentially
     for (const { event, occurredAtUtc, timezone } of indexedEvents) {
@@ -234,6 +246,20 @@ export class ValuationEngine {
       }
 
       const warehouseId = normalizeWarehouseId(event.warehouseId);
+
+      if (event.type === 'WRITE_DOWN') {
+        const line = this.writeDownService.apply(event, {
+          policy,
+          occurredAtUtc,
+          timezone,
+          bucket: buckets.get(bucketKey(event.tenantId, event.sku, warehouseId)),
+          recordAudit: recordAnyAudit
+        });
+        totalWriteDownsMinorUnits += writeDownOf(line);
+        lineItems.push(line);
+        continue;
+      }
+
       const recordAudit: AuditRecorder = (entry) =>
         recordAnyAudit({ ...warehouseField(warehouseId), ...entry });
 
@@ -374,6 +400,7 @@ export class ValuationEngine {
       totalCogsMinorUnits,
       totalReturnsMinorUnits,
       totalAdjustmentsMinorUnits,
+      ...(totalWriteDownsMinorUnits === 0 ? {} : { totalWriteDownsMinorUnits }),
       totalEndingValueMinorUnits,
       currency: policy.currency
     };
@@ -424,6 +451,8 @@ export class ValuationEngine {
     };
     const baseSkuCogs = new Map<string, number>();
     const revSkuCogs = new Map<string, number>();
+    const baseSkuWriteDowns = new Map<string, number>();
+    const revSkuWriteDowns = new Map<string, number>();
 
     // ADJUSTMENT lines are excluded so per-SKU COGS matches totals.totalCogsMinorUnits.
     const cogsOf = (item: ValuationLineItem): number =>
@@ -431,10 +460,12 @@ export class ValuationEngine {
     for (const item of baseline.lineItems) {
       const key = keyOf(item);
       baseSkuCogs.set(key, (baseSkuCogs.get(key) ?? 0) + cogsOf(item));
+      baseSkuWriteDowns.set(key, (baseSkuWriteDowns.get(key) ?? 0) + writeDownOf(item));
     }
     for (const item of revised.lineItems) {
       const key = keyOf(item);
       revSkuCogs.set(key, (revSkuCogs.get(key) ?? 0) + cogsOf(item));
+      revSkuWriteDowns.set(key, (revSkuWriteDowns.get(key) ?? 0) + writeDownOf(item));
     }
 
     const baseBalances = new Map(
@@ -474,6 +505,7 @@ export class ValuationEngine {
           baselineCogsMinorUnits: bCogs,
           revisedCogsMinorUnits: rCogs,
           cogsDeltaMinorUnits: rCogs - bCogs,
+          ...writeDownDeltaField(baseSkuWriteDowns.get(key), revSkuWriteDowns.get(key)),
           baselineEndingQuantity: bQty.toFixed(),
           revisedEndingQuantity: rQty.toFixed(),
           endingQuantityDelta: rQty.minus(bQty).toFixed(),
@@ -523,6 +555,7 @@ export class ValuationEngine {
       const changed =
         bLine.cogsMinorUnits !== rLine.cogsMinorUnits ||
         bLine.receiptValueMinorUnits !== rLine.receiptValueMinorUnits ||
+        writeDownOf(bLine) !== writeDownOf(rLine) ||
         bLine.quantityBase !== rLine.quantityBase ||
         bLine.warehouseId !== rLine.warehouseId ||
         bLine.transfer?.fromWarehouseId !== rLine.transfer?.fromWarehouseId ||
@@ -585,6 +618,10 @@ export class ValuationEngine {
       revisedMethod: revised.policy.method,
       currency: baseline.currency,
       cogsDeltaMinorUnits,
+      ...writeDownDeltaField(
+        baseline.totals.totalWriteDownsMinorUnits,
+        revised.totals.totalWriteDownsMinorUnits
+      ),
       endingValueDeltaMinorUnits,
       skuDiffs,
       eventDiffs,
@@ -1118,10 +1155,11 @@ export class ValuationEngine {
         }
       });
 
+      const drawn = drawnLayers.get(dep.layerId)!;
       const arriving = source.shared.knownLayers
         .get(dep.layerId)!
         .heldAt(toWarehouseId, Quantity.fromBase(dep.quantityDepleted, dep.baseUnit), dep.totalCostMinorUnits)
-        .withLandedUnitCost(drawnLayers.get(dep.layerId)!.landedUnitCostMinorUnits, policy.roundingMode);
+        .withUnitCostChanges(drawn.landedUnitCostMinorUnits, drawn.writeDownUnitCostMinorUnits, policy.roundingMode);
       const settlement = this.settleNegativeBalance(
         destination, arriving, policy, event.eventId, occurredAtUtc, timezone, recordAudit
       );
@@ -1364,7 +1402,8 @@ export class ValuationEngine {
     }
     const known = bucket.shared.knownLayers.get(layer.layerId);
     if (!known) {
-      bucket.shared.knownLayers.set(layer.layerId, layer);
+      // A write-down belongs to the stock of one warehouse, not to the layer everywhere.
+      bucket.shared.knownLayers.set(layer.layerId, layer.withoutWriteDown());
       return;
     }
     if (

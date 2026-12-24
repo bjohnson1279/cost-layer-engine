@@ -327,4 +327,30 @@ describe('Fastify HTTP API Integration (/api/v1)', () => {
     expect(missing.statusCode).toBe(422);
     expect(missing.json().code).toBe('LANDED_COST_TARGET_NOT_FOUND');
   });
+
+  it('accepts a write-down and its ending layers, and rejects a negative or misspelled value', async () => {
+    const base = { tenantId: 't-wd', sku: 'SKU-A', timezone: 'UTC' };
+    const events = [
+      { ...base, eventId: 'r1', type: 'RECEIPT' as const, occurredAt: '2026-01-01T00:00:00.000Z', quantity: 4, unit: 'EA', unitCostMinorUnits: 100 },
+      { ...base, eventId: 'w1', type: 'WRITE_DOWN' as const, occurredAt: '2026-01-02T00:00:00.000Z', netRealizableUnitValueMinorUnits: 62.5, reason: 'Damaged' }
+    ];
+    const policy = { policyId: 'p', method: 'FIFO' as const, currency: 'USD', roundingMode: 'HALF_EVEN' as const };
+    const post = (body: unknown) =>
+      app.inject({ method: 'POST', url: '/api/v1/valuations/calculate', payload: body as Record<string, unknown> });
+
+    const ok = await post({ policy, events });
+    expect(ok.statusCode).toBe(200);
+    expect(ok.json().totals).toMatchObject({ totalWriteDownsMinorUnits: 150, totalEndingValueMinorUnits: 250 });
+    const [balance] = ok.json().endingBalances;
+
+    const next = await post({ policy, openingLayers: balance.layers, events: [] });
+    expect(next.json().endingBalances[0].layers).toEqual(balance.layers);
+
+    for (const change of [{ netRealizableUnitValueMinorUnits: -1 }, { quantity: 2 }]) {
+      expect((await post({ policy, events: [events[0], { ...events[1], ...change }] })).statusCode).toBe(400);
+    }
+    const missing = await post({ policy, events: [events[1]] });
+    expect(missing.statusCode).toBe(422);
+    expect(missing.json().code).toBe('WRITE_DOWN_STOCK_NOT_FOUND');
+  });
 });
