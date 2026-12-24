@@ -37,6 +37,8 @@ export interface CostLayerSnapshot {
   readonly layerId: string;
   readonly tenantId: string;
   readonly sku: string;
+  /** Warehouse holding the stock. Omitted for stock not assigned to a warehouse. */
+  readonly warehouseId?: string;
   readonly receivedAt: string;
   readonly timezone: string;
   readonly originalQuantity: string;
@@ -84,6 +86,7 @@ export interface AuditEntrySnapshot {
   readonly eventId: string | null;
   readonly tenantId: string | null;
   readonly sku: string | null;
+  readonly warehouseId?: string;
   readonly action: string;
   readonly layerId: string | null;
   readonly message: string;
@@ -99,7 +102,12 @@ export interface BaseMovementEvent {
   readonly referenceId?: string;
 }
 
-export interface ReceiptMovementEvent extends BaseMovementEvent {
+/** A movement that happens in one warehouse (or in unassigned stock when omitted). */
+export interface WarehouseMovementEvent extends BaseMovementEvent {
+  readonly warehouseId?: string;
+}
+
+export interface ReceiptMovementEvent extends WarehouseMovementEvent {
   readonly type: 'RECEIPT';
   readonly quantity: number | string;
   readonly unit: string;
@@ -111,13 +119,13 @@ export interface ReceiptMovementEvent extends BaseMovementEvent {
   readonly expiresAt?: string | null;
 }
 
-export interface IssueMovementEvent extends BaseMovementEvent {
+export interface IssueMovementEvent extends WarehouseMovementEvent {
   readonly type: 'ISSUE';
   readonly quantity: number | string;
   readonly unit: string;
 }
 
-export interface ReturnMovementEvent extends BaseMovementEvent {
+export interface ReturnMovementEvent extends WarehouseMovementEvent {
   readonly type: 'RETURN';
   readonly quantity: number | string;
   readonly unit: string;
@@ -129,7 +137,7 @@ export interface ReturnMovementEvent extends BaseMovementEvent {
   readonly expiresAt?: string | null;
 }
 
-export interface AdjustmentMovementEvent extends BaseMovementEvent {
+export interface AdjustmentMovementEvent extends WarehouseMovementEvent {
   readonly type: 'ADJUSTMENT';
   readonly quantityDelta: number | string;
   readonly unit: string;
@@ -146,7 +154,7 @@ export interface KitComponentSpec {
   readonly unit: string;
 }
 
-export interface KitBuildMovementEvent extends BaseMovementEvent {
+export interface KitBuildMovementEvent extends WarehouseMovementEvent {
   readonly type: 'KIT_BUILD';
   readonly quantity: number | string;
   readonly unit: string;
@@ -157,12 +165,26 @@ export interface KitBuildMovementEvent extends BaseMovementEvent {
   readonly expiresAt?: string | null;
 }
 
+/**
+ * Moves stock between warehouses at cost. The layers keep their id, received date, lot,
+ * expiry and unit cost, so transferred stock keeps its place in FIFO/LIFO/FEFO order.
+ */
+export interface TransferMovementEvent extends BaseMovementEvent {
+  readonly type: 'TRANSFER';
+  /** Omit to move stock that is not assigned to a warehouse yet. */
+  readonly fromWarehouseId?: string;
+  readonly toWarehouseId: string;
+  readonly quantity: number | string;
+  readonly unit: string;
+}
+
 export type MovementEvent =
   | ReceiptMovementEvent
   | IssueMovementEvent
   | ReturnMovementEvent
   | AdjustmentMovementEvent
-  | KitBuildMovementEvent;
+  | KitBuildMovementEvent
+  | TransferMovementEvent;
 
 export interface LayerDepletionRecord {
   readonly layerId: string;
@@ -184,11 +206,20 @@ export interface KitComponentValuation {
   readonly depletions: readonly LayerDepletionRecord[];
 }
 
+export interface TransferValuation {
+  readonly fromWarehouseId: string | null;
+  readonly toWarehouseId: string;
+  /** Cost moved between the warehouses. Not a receipt and not COGS. */
+  readonly transferredValueMinorUnits: number;
+}
+
 export interface ValuationLineItem {
   readonly eventId: string;
   readonly eventType: MovementEvent['type'];
   readonly tenantId: string;
   readonly sku: string;
+  /** For a TRANSFER this is the destination; its `depletions` come from `transfer.fromWarehouseId`. */
+  readonly warehouseId?: string;
   readonly occurredAtUtc: string;
   readonly timezone: string;
   readonly quantityBase: string;
@@ -198,11 +229,15 @@ export interface ValuationLineItem {
   readonly depletions: readonly LayerDepletionRecord[];
   readonly createdLayerId: string | null;
   readonly kitComponents?: readonly KitComponentValuation[];
+  readonly transfer?: TransferValuation;
 }
 
+/** One balance per (tenant, SKU, warehouse). */
 export interface SkuEndingBalance {
   readonly tenantId: string;
   readonly sku: string;
+  /** Warehouse holding the stock. Omitted for stock not assigned to a warehouse. */
+  readonly warehouseId?: string;
   readonly baseUnit: string;
   readonly quantityOnHand: string;
   readonly totalValueMinorUnits: number;
@@ -241,6 +276,7 @@ export interface ValuationLedger {
 export interface SkuValuationDiff {
   readonly tenantId: string;
   readonly sku: string;
+  readonly warehouseId?: string;
   readonly baselineCogsMinorUnits: number;
   readonly revisedCogsMinorUnits: number;
   readonly cogsDeltaMinorUnits: number;
@@ -257,6 +293,7 @@ export interface EventValuationDiff {
   readonly status: 'ADDED' | 'REMOVED' | 'MODIFIED' | 'UNCHANGED';
   readonly tenantId: string;
   readonly sku: string;
+  readonly warehouseId?: string;
   readonly baselineCogsMinorUnits: number;
   readonly revisedCogsMinorUnits: number;
   readonly cogsDeltaMinorUnits: number;

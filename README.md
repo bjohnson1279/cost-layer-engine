@@ -7,9 +7,10 @@ A pure, deterministic, stateless TypeScript/Node.js cost-layer inventory valuati
 - **Zero infrastructure coupling in `src/domain/`**: No DB, ORM, HTTP, or filesystem imports.
 - **Data-driven valuation policies**: `FIFO`, `LIFO`, `FEFO` (expiry-aware), and `WEIGHTED_AVERAGE` dispatched via `POLICY_REGISTRY`.
 - **Safe monetary arithmetic**: Integer minor units (`minorUnits`) with `decimal.js` (`HALF_EVEN` / `HALF_UP`) and zero penny drift on full depletion.
-- **Full movement lifecycle**: `RECEIPT`, `ISSUE`, `RETURN` (`RETURN_TO_LAYER` vs `NEW_LAYER`), `ADJUSTMENT`, and `KIT_BUILD` (component roll-up + assembly overhead).
+- **Full movement lifecycle**: `RECEIPT`, `ISSUE`, `RETURN` (`RETURN_TO_LAYER` vs `NEW_LAYER`), `ADJUSTMENT`, `KIT_BUILD` (component roll-up + assembly overhead), and `TRANSFER` between warehouses.
+- **Warehouses**: Optional `warehouseId` on movements and layers; each warehouse keeps its own layers, average cost, and ending balance.
 - **UoM normalization**: Exact decimal conversion factors per SKU.
-- **Multi-tenant SKU isolation**: Strict `(tenantId, sku)` partitioning.
+- **Multi-tenant SKU isolation**: Strict `(tenantId, sku, warehouseId)` partitioning.
 - **Deterministic auditability**: SHA-256 `statementId` / `correlationId`, full `AuditEntry[]` trail, and retroactive movement / policy-change `diff()`.
 - **Dual delivery**: Embed in-process via `src/index.ts` or run as a Fastify HTTP microservice with OpenAPI docs at `/docs` and RFC 7807 `application/problem+json` error responses.
 
@@ -60,6 +61,27 @@ const ledger = calculateValuation({
   ]
 });
 ```
+
+### Warehouses and transfers
+
+Add `warehouseId` to any movement or opening layer to track stock per warehouse, and use `TRANSFER` to move it:
+
+```ts
+{
+  eventId: 'xfer-1',
+  type: 'TRANSFER',
+  tenantId: 'tenant-1',
+  sku: 'WIDGET-1',
+  occurredAt: '2026-01-03T10:00:00.000Z',
+  timezone: 'America/Denver',
+  fromWarehouseId: 'EAST', // omit to move stock that has no warehouse yet
+  toWarehouseId: 'WEST',
+  quantity: 4,
+  unit: 'EA'
+}
+```
+
+`endingBalances` then has one entry per `(tenantId, sku, warehouseId)`. Without `warehouseId`, inputs and results are the same as before. See section 8 of [ACCOUNTING_NOTES.md](./ACCOUNTING_NOTES.md).
 
 ## HTTP API (`/api/v1`)
 

@@ -14,6 +14,7 @@ import { ValuationPolicyConfig } from '../value-objects/ValuationPolicyConfig.js
 export interface AllocationContext {
   readonly tenantId: string;
   readonly sku: string;
+  readonly warehouseId?: string;
   readonly occurredAtUtc: string;
   readonly timezone: string;
 }
@@ -69,7 +70,8 @@ function allocateDiscreteLayers(
       context.sku,
       requested.baseValueString,
       availableBase.toFixed(),
-      requested.baseUnit
+      requested.baseUnit,
+      context.warehouseId
     );
   }
 
@@ -199,7 +201,8 @@ function allocateWeightedAverage(
       context.sku,
       requested.baseValueString,
       totalQtyDec.toFixed(),
-      requested.baseUnit
+      requested.baseUnit,
+      context.warehouseId
     );
   }
 

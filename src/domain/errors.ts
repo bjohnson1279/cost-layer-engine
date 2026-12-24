@@ -16,12 +16,20 @@ export class InsufficientStockError extends DomainError {
     sku: string,
     requestedBase: string,
     availableBase: string,
-    baseUnit: string
+    baseUnit: string,
+    warehouseId?: string
   ) {
     super(
       'INSUFFICIENT_STOCK',
-      `Insufficient stock for tenant "${tenantId}" SKU "${sku}": requested ${requestedBase} ${baseUnit}, available ${availableBase} ${baseUnit}`,
-      { tenantId, sku, requestedBase, availableBase, baseUnit }
+      `Insufficient stock for tenant "${tenantId}" SKU "${sku}"${warehouseId === undefined ? '' : ` in warehouse "${warehouseId}"`}: requested ${requestedBase} ${baseUnit}, available ${availableBase} ${baseUnit}`,
+      {
+        tenantId,
+        sku,
+        ...(warehouseId === undefined ? {} : { warehouseId }),
+        requestedBase,
+        availableBase,
+        baseUnit
+      }
     );
   }
 }

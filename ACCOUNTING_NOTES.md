@@ -34,6 +34,7 @@ All allocation policies are dispatched through a data-driven `POLICY_REGISTRY` r
 | `RETURN` | `totalReturnsMinorUnits` | Restored or new-layer value. |
 | `ADJUSTMENT` | `totalAdjustmentsMinorUnits` | Net: positive adjustments add value, negative adjustments (shrink) subtract it. Shrink is **not** included in `totalCogsMinorUnits`. On the line item, removed value still appears in `cogsMinorUnits`. |
 | `KIT_BUILD` | `totalReceiptsMinorUnits` | **Assembly overhead only.** Component cost moves from the component SKUs into the kit layer and is not new value. The line item's `receiptValueMinorUnits` still shows the full rolled-up kit value. |
+| `TRANSFER` | none | Value moves between warehouses. The line item's `transfer.transferredValueMinorUnits` shows how much. |
 | Negative-balance settlement variance | `totalCogsMinorUnits` (or `totalAdjustmentsMinorUnits` when the settling movement is an `ADJUSTMENT`) | See section 6. |
 
 `totals` has no opening-value field; compute it from the `openingLayers` you supplied (sum of `remainingValueMinorUnits`).
@@ -51,7 +52,7 @@ Under `WEIGHTED_AVERAGE`, a layer's `unitCostMinorUnits` stays its original rece
 
 ## 5. Timestamps & Determinism
 
-- Every movement event must have a unique `eventId` (`DUPLICATE_EVENT_ID`), and a layer id may be used only once per `(tenantId, sku)`, including by opening and depleted layers (`DUPLICATE_LAYER_ID`). Restoring a return into an existing layer reuses that layer and is not a duplicate.
+- Every movement event must have a unique `eventId` (`DUPLICATE_EVENT_ID`), and a layer id may be used only once per `(tenantId, sku)`, including by opening and depleted layers and across warehouses (`DUPLICATE_LAYER_ID`). Restoring a return into an existing layer reuses that layer and is not a duplicate.
 
 - All event and layer timestamps must be ISO-8601 UTC (`...Z`) accompanied by an explicit IANA timezone identifier (e.g., `America/Denver`, `UTC`).
 - Every calculation produces deterministic SHA-256 `correlationId` and `statementId` digests over canonicalized JSON payloads, enabling idempotent recalculation and auditable retroactive diffs (`POST /api/v1/valuations/diff`).
@@ -63,10 +64,23 @@ Off by default: an `ISSUE`, negative `ADJUSTMENT`, or kit component that needs m
 When `allowNegativeInventory: true`:
 
 - All on-hand layers are depleted by the active policy first. The remaining **shortfall** is issued at a provisional unit cost: the last cost depleted in the same movement, otherwise the SKU's last depleted cost, otherwise the cost of the last layer that entered the SKU. If the SKU has no cost history at all, the movement is rejected with `NEGATIVE_INVENTORY_NO_COST_BASIS`.
-- The shortfall appears as a depletion from the synthetic layer `NEGATIVE:<tenantId>:<sku>` and is carried as a negative balance. The SKU's ending `quantityOnHand` and `totalValueMinorUnits` are negative; its `layers` list is empty.
-- The next inflow for that SKU (`RECEIPT`, `RETURN`, positive `ADJUSTMENT`, or `KIT_BUILD` of that SKU) settles the negative balance first, at the inflow layer's own cost. The difference between that actual cost and the provisional cost is a **variance**, reported in the settling line's `cogsMinorUnits` and in `totalCogsMinorUnits` (or net adjustments, for an `ADJUSTMENT`). Any units left over stay in the inflow layer. A `NEGATIVE_BALANCE_SETTLED` audit entry records the quantities and amounts.
+- The shortfall appears as a depletion from the synthetic layer `NEGATIVE:<tenantId>:<sku>` (plus `:<warehouseId>` when there is one) and is carried as a negative balance. The SKU's ending `quantityOnHand` and `totalValueMinorUnits` are negative; its `layers` list is empty.
+- The next inflow for that SKU (`RECEIPT`, `RETURN`, positive `ADJUSTMENT`, `KIT_BUILD` of that SKU, or an arriving `TRANSFER`) settles the negative balance first, at the inflow layer's own cost. The difference between that actual cost and the provisional cost is a **variance**, reported in the settling line's `cogsMinorUnits` and in `totalCogsMinorUnits` (or net adjustments, for an `ADJUSTMENT`). Any units left over stay in the inflow layer. A `NEGATIVE_BALANCE_SETTLED` audit entry records the quantities and amounts.
 - Opening layers cannot express a negative balance; carry one forward by replaying the originating movements.
 
 ## 7. Performance
 
 Each SKU's active layers are kept in the policy's draw order with running quantity and value totals. An issue touches only the layers it draws from, so processing time grows roughly linearly with the number of events even when a SKU has tens of thousands of open layers (40,000 events against ~20,000 open layers run in under a second on a laptop for every method).
+
+## 8. Warehouses & Transfers
+
+`warehouseId` is optional on every movement and opening layer. Stock without one is kept apart as unassigned stock, and results for it carry no `warehouseId`.
+
+- **Costing is per warehouse.** Each `(tenantId, sku, warehouseId)` has its own layers, moving average, last known cost, and negative balance. An issue never draws from another warehouse; it fails with `INSUFFICIENT_STOCK`, or goes negative in its own warehouse if the policy allows that. A `KIT_BUILD` takes its components from, and puts the kit in, its own warehouse.
+- **Transfers move stock at cost.** The policy picks which layers leave the source. Each one arrives with the same `layerId`, `receivedAt`, unit cost, lot, serial, and expiry, so stock keeps its age for FIFO, LIFO, and FEFO. Under `WEIGHTED_AVERAGE` it leaves at the source's average and is blended into the destination's average.
+- **No profit effect.** A transfer adds nothing to receipts or COGS. The one exception is a destination with a negative balance: arriving stock settles it, and the variance goes to COGS as in section 6.
+- **Stock on hand is required.** A transfer larger than the source's stock is rejected with `INSUFFICIENT_STOCK`, even with `allowNegativeInventory`, because the shortfall has no cost layer to move.
+- **Split layers.** One `layerId` can be active in several warehouses after a transfer, and parts that meet again are merged. `originalQuantity` stays the size of the original layer. Opening layers may repeat an id across warehouses only if the received date, unit cost, lot, serial, and expiry match (`LAYER_ORIGIN_CONFLICT`).
+- **Returns** go to the return's `warehouseId`. `RETURN_TO_LAYER` can restore a layer in a warehouse that never held it. `NEW_LAYER` without a unit cost uses that warehouse's own last depleted cost.
+- **In transit.** A transfer is immediate. To show stock on the road, transfer it to a warehouse such as `IN-TRANSIT` when it ships and on to the destination when it arrives.
+- Freight and other transfer charges are not added to the cost of the stock.

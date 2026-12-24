@@ -281,4 +281,24 @@ describe('Fastify HTTP API Integration (/api/v1)', () => {
     expect(body.code).toBe('INSUFFICIENT_STOCK');
     expect(body.details.sku).toBe('EMPTY-SKU');
   });
+
+  it('accepts warehouses and transfers, and rejects a transfer that uses warehouseId', async () => {
+    const base = { tenantId: 't-wh', sku: 'SKU-A', timezone: 'UTC', unit: 'EA' };
+    const events = [
+      { ...base, eventId: 'r1', type: 'RECEIPT' as const, occurredAt: '2026-01-01T00:00:00.000Z', warehouseId: 'EAST', quantity: 5, unitCostMinorUnits: 100 },
+      { ...base, eventId: 'x1', type: 'TRANSFER' as const, occurredAt: '2026-01-02T00:00:00.000Z', fromWarehouseId: 'EAST', toWarehouseId: 'WEST', quantity: 2 }
+    ];
+    const policy = { policyId: 'p', method: 'FIFO' as const, currency: 'USD', roundingMode: 'HALF_EVEN' as const };
+    const post = (body: unknown) =>
+      app.inject({ method: 'POST', url: '/api/v1/valuations/calculate', payload: body as Record<string, unknown> });
+
+    const ok = await post({ policy, events });
+    expect(ok.statusCode).toBe(200);
+    expect(
+      ok.json().endingBalances.map((b: { warehouseId: string; totalValueMinorUnits: number }) => [b.warehouseId, b.totalValueMinorUnits])
+    ).toEqual([['EAST', 300], ['WEST', 200]]);
+
+    const bad = await post({ policy, events: [events[0], { ...events[1], warehouseId: 'EAST' }] });
+    expect(bad.statusCode).toBe(400);
+  });
 });

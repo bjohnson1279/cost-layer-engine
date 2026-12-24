@@ -14,6 +14,7 @@ export interface LayerDeltaSummary extends LayerDepletionRecord {
   readonly eventId: string;
   readonly tenantId: string;
   readonly sku: string;
+  readonly warehouseId?: string;
 }
 
 export interface PolicyDecisionDiffSummary {
@@ -56,11 +57,15 @@ export function formatPolicyCatalogResult(
 function extractLayerDeltas(ledger: ValuationLedger): readonly LayerDeltaSummary[] {
   const deltas: LayerDeltaSummary[] = [];
   for (const item of ledger.lineItems) {
+    // A transfer draws from its source; its line item carries the destination.
+    const warehouseId = item.transfer ? item.transfer.fromWarehouseId ?? undefined : item.warehouseId;
+    const warehouse = warehouseId === undefined ? {} : { warehouseId };
     for (const dep of item.depletions) {
       deltas.push({
         eventId: item.eventId,
         tenantId: item.tenantId,
         sku: item.sku,
+        ...warehouse,
         ...dep
       });
     }
@@ -71,6 +76,7 @@ function extractLayerDeltas(ledger: ValuationLedger): readonly LayerDeltaSummary
             eventId: item.eventId,
             tenantId: item.tenantId,
             sku: comp.componentSku,
+            ...warehouse,
             ...dep
           });
         }
@@ -119,7 +125,10 @@ export function formatKitCogsResult(
 
   const kitBalance = kitLine
     ? ledger.endingBalances.find(
-        (b) => b.tenantId === kitLine.tenantId && b.sku === kitLine.sku
+        (b) =>
+          b.tenantId === kitLine.tenantId &&
+          b.sku === kitLine.sku &&
+          b.warehouseId === kitLine.warehouseId
       )
     : undefined;
   const kitLayer = kitLine?.createdLayerId

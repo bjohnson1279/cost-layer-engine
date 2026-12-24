@@ -11,6 +11,7 @@ import type {
   ReturnMovementEvent,
   SkuEndingBalance,
   SkuValuationDiff,
+  TransferMovementEvent,
   ValuationDiffResult,
   ValuationInput,
   ValuationLedger,
@@ -22,6 +23,7 @@ import {
   assertValidUtcTimestamp,
   compareUtcTimestamps
 } from '../utils/timestamp.js';
+import { normalizeWarehouseId, warehouseField } from '../utils/warehouse.js';
 import { AuditEntry } from '../value-objects/AuditEntry.js';
 import { CostLayer } from '../value-objects/CostLayer.js';
 import { Money } from '../value-objects/Money.js';
@@ -33,13 +35,21 @@ import { LayerAllocator } from './LayerAllocator.js';
 import { LayerBook } from './LayerBook.js';
 import type { AllocationContext, AllocationResult } from './PolicyRegistry.js';
 
-interface TenantSkuBucket {
+/** Stock and cost state of one SKU in one warehouse. */
+interface StockBucket {
   readonly tenantId: string;
   readonly sku: string;
+  /** Null for stock not assigned to a warehouse. */
+  readonly warehouseId: string | null;
   readonly baseUnit: string;
   /** Active layers in policy draw order, with running totals. */
   readonly book: LayerBook;
   archivedLayers: Map<string, CostLayer>;
+  /**
+   * Every layer id ever used for this (tenant, SKU), shared by all its warehouses. A layer
+   * keeps its id when it is transferred, so one id always means one original receipt.
+   */
+  readonly knownLayers: Map<string, CostLayer>;
   lastDepletedUnitCostMinorUnits: number | null;
   /** Unit cost of the most recent layer that entered this bucket (cost basis fallback for negative inventory). */
   lastInflowUnitCostMinorUnits: number | null;
@@ -66,14 +76,29 @@ interface InflowSettlement {
 
 type AuditRecorder = (entry: Omit<AuditEntrySnapshot, 'sequence'>) => void;
 
-function bucketKey(tenantId: string, sku: string): string {
-  return `${tenantId}::${sku}`;
+type BucketProvider = (
+  tenantId: string,
+  sku: string,
+  warehouseId: string | null,
+  baseUnit?: string
+) => StockBucket;
+
+function bucketKey(tenantId: string, sku: string, warehouseId: string | null): string {
+  return JSON.stringify([tenantId, sku, warehouseId]);
+}
+
+function compareWarehouseIds(a: string | null, b: string | null): number {
+  if (a === b) return 0;
+  if (a === null) return -1;
+  if (b === null) return 1;
+  return a.localeCompare(b);
 }
 
 const NEGATIVE_BALANCE_LAYER_PREFIX = 'NEGATIVE:';
 
-function negativeBalanceLayerId(tenantId: string, sku: string): string {
-  return `${NEGATIVE_BALANCE_LAYER_PREFIX}${tenantId}:${sku}`;
+function negativeBalanceLayerId(bucket: StockBucket): string {
+  const warehouse = bucket.warehouseId === null ? '' : `:${bucket.warehouseId}`;
+  return `${NEGATIVE_BALANCE_LAYER_PREFIX}${bucket.tenantId}:${bucket.sku}${warehouse}`;
 }
 
 function isNegativeBalanceLayerId(layerId: string): boolean {
@@ -94,27 +119,36 @@ export class ValuationEngine {
 
   public calculate(input: ValuationInput): ValuationLedger {
     const policy = ValuationPolicyConfig.create(input.policy);
-    const buckets = new Map<string, TenantSkuBucket>();
+    const buckets = new Map<string, StockBucket>();
+    const knownLayersBySku = new Map<string, Map<string, CostLayer>>();
     const auditTrail: AuditEntrySnapshot[] = [];
     let auditSeq = 1;
 
-    const recordAudit = (entry: Omit<AuditEntrySnapshot, 'sequence'>): void => {
+    const recordAnyAudit: AuditRecorder = (entry) => {
       const built = AuditEntry.create({ ...entry, sequence: auditSeq++ });
       auditTrail.push(built.toSnapshot());
     };
 
-    const getOrCreateBucket = (tenantId: string, sku: string, baseUnit?: string): TenantSkuBucket => {
-      const key = bucketKey(tenantId, sku);
+    const getOrCreateBucket: BucketProvider = (tenantId, sku, warehouseId, baseUnit) => {
+      const key = bucketKey(tenantId, sku, warehouseId);
       const existing = buckets.get(key);
       if (existing) {
         return existing;
       }
-      const created: TenantSkuBucket = {
+      const skuKey = bucketKey(tenantId, sku, null);
+      let knownLayers = knownLayersBySku.get(skuKey);
+      if (!knownLayers) {
+        knownLayers = new Map();
+        knownLayersBySku.set(skuKey, knownLayers);
+      }
+      const created: StockBucket = {
         tenantId,
         sku,
+        warehouseId,
         baseUnit: (baseUnit ?? policy.getBaseUnitForSku(sku)).trim().toUpperCase(),
         book: new LayerBook(policy, (layers, qty, p, ctx) => this.allocator.allocate(layers, qty, p, ctx)),
         archivedLayers: new Map(),
+        knownLayers,
         lastDepletedUnitCostMinorUnits: null,
         lastInflowUnitCostMinorUnits: null,
         negativeBalance: null
@@ -129,15 +163,17 @@ export class ValuationEngine {
       if (layer.currency !== policy.currency) {
         throw new CurrencyMismatchError(policy.currency, layer.currency);
       }
-      const bucket = getOrCreateBucket(layer.tenantId, layer.sku, layer.baseUnit);
+      const bucket = getOrCreateBucket(layer.tenantId, layer.sku, layer.warehouseId, layer.baseUnit);
+      this.registerOpeningLayer(bucket, layer);
       bucket.lastInflowUnitCostMinorUnits = layer.unitCost.minorUnits;
       this.placeInflowLayer(bucket, layer);
-      recordAudit({
+      recordAnyAudit({
         timestampUtc: layer.receivedAt,
         timezone: layer.timezone,
         eventId: null,
         tenantId: layer.tenantId,
         sku: layer.sku,
+        ...warehouseField(layer.warehouseId),
         action: 'OPENING_LAYER_LOADED',
         layerId: layer.layerId,
         message: `Loaded opening layer "${layer.layerId}" with ${layer.remainingQuantityString} ${layer.baseUnit} @ ${layer.unitCost.minorUnits} ${layer.currency}`
@@ -177,6 +213,17 @@ export class ValuationEngine {
 
     // 3. Process events sequentially
     for (const { event, occurredAtUtc, timezone } of indexedEvents) {
+      if (event.type === 'TRANSFER') {
+        const line = this.handleTransfer(event, occurredAtUtc, timezone, policy, getOrCreateBucket, recordAnyAudit);
+        totalCogsMinorUnits += line.cogsMinorUnits;
+        lineItems.push(line);
+        continue;
+      }
+
+      const warehouseId = normalizeWarehouseId(event.warehouseId);
+      const recordAudit: AuditRecorder = (entry) =>
+        recordAnyAudit({ ...warehouseField(warehouseId), ...entry });
+
       if (event.type === 'RECEIPT') {
         const line = this.handleReceipt(event, occurredAtUtc, timezone, policy, getOrCreateBucket, recordAudit);
         totalReceiptsMinorUnits += line.receiptValueMinorUnits;
@@ -201,21 +248,22 @@ export class ValuationEngine {
         const result = this.kitService.buildKit(
           event,
           occurredAtUtc,
-          (tenantId, sku) => getOrCreateBucket(tenantId, sku).book.layersWithValues(),
+          (tenantId, sku) => getOrCreateBucket(tenantId, sku, warehouseId).book.layersWithValues(),
           policy,
           (componentSku, quantity) =>
             this.allocateFromBucket(
-              getOrCreateBucket(event.tenantId, componentSku, quantity.baseUnit),
+              getOrCreateBucket(event.tenantId, componentSku, warehouseId, quantity.baseUnit),
               quantity,
               policy,
-              { tenantId: event.tenantId, sku: componentSku, occurredAtUtc, timezone },
+              { tenantId: event.tenantId, sku: componentSku, ...warehouseField(warehouseId), occurredAtUtc, timezone },
               true,
               event.eventId,
               recordAudit
             )
         );
 
-        const kitBucket = getOrCreateBucket(event.tenantId, event.sku, result.kitLayer.baseUnit);
+        const kitBucket = getOrCreateBucket(event.tenantId, event.sku, warehouseId, result.kitLayer.baseUnit);
+        this.registerNewLayer(kitBucket, result.kitLayer);
         const kitSettlement = this.settleNegativeBalance(
           kitBucket, result.kitLayer, policy, event.eventId, occurredAtUtc, timezone, recordAudit
         );
@@ -249,6 +297,7 @@ export class ValuationEngine {
           eventType: 'KIT_BUILD',
           tenantId: event.tenantId,
           sku: event.sku,
+          ...warehouseField(warehouseId),
           occurredAtUtc,
           timezone,
           quantityBase: result.kitLayer.remainingQuantityString,
@@ -262,10 +311,12 @@ export class ValuationEngine {
       }
     }
 
-    // 4. Build deterministic ending balances sorted by (tenantId, sku)
+    // 4. Build deterministic ending balances sorted by (tenantId, sku, warehouseId)
     const sortedBuckets = [...buckets.values()].sort((a, b) => {
       const tCmp = a.tenantId.localeCompare(b.tenantId);
-      return tCmp !== 0 ? tCmp : a.sku.localeCompare(b.sku);
+      return (
+        tCmp || a.sku.localeCompare(b.sku) || compareWarehouseIds(a.warehouseId, b.warehouseId)
+      );
     });
 
     const endingBalances: SkuEndingBalance[] = [];
@@ -287,6 +338,7 @@ export class ValuationEngine {
       endingBalances.push({
         tenantId: bucket.tenantId,
         sku: bucket.sku,
+        ...warehouseField(bucket.warehouseId),
         baseUnit: bucket.baseUnit,
         quantityOnHand: qtyOnHand.toFixed(),
         totalValueMinorUnits: valueMinorUnits,
@@ -341,7 +393,14 @@ export class ValuationEngine {
       throw new CurrencyMismatchError(baseline.currency, revised.currency);
     }
 
-    const skuKeys = new Set<string>();
+    // One row per (tenant, SKU, warehouse), like endingBalances.
+    const skuKeys = new Map<string, { tenantId: string; sku: string; warehouseId: string | null }>();
+    const keyOf = (row: { tenantId: string; sku: string; warehouseId?: string }): string => {
+      const parts = { tenantId: row.tenantId, sku: row.sku, warehouseId: row.warehouseId ?? null };
+      const key = bucketKey(parts.tenantId, parts.sku, parts.warehouseId);
+      skuKeys.set(key, parts);
+      return key;
+    };
     const baseSkuCogs = new Map<string, number>();
     const revSkuCogs = new Map<string, number>();
 
@@ -349,35 +408,35 @@ export class ValuationEngine {
     const cogsOf = (item: ValuationLineItem): number =>
       item.eventType === 'ADJUSTMENT' ? 0 : item.cogsMinorUnits;
     for (const item of baseline.lineItems) {
-      const key = bucketKey(item.tenantId, item.sku);
-      skuKeys.add(key);
+      const key = keyOf(item);
       baseSkuCogs.set(key, (baseSkuCogs.get(key) ?? 0) + cogsOf(item));
     }
     for (const item of revised.lineItems) {
-      const key = bucketKey(item.tenantId, item.sku);
-      skuKeys.add(key);
+      const key = keyOf(item);
       revSkuCogs.set(key, (revSkuCogs.get(key) ?? 0) + cogsOf(item));
     }
 
     const baseBalances = new Map(
       baseline.endingBalances.map((b) => {
-        const key = bucketKey(b.tenantId, b.sku);
-        skuKeys.add(key);
+        const key = keyOf(b);
         return [key, b] as const;
       })
     );
     const revBalances = new Map(
       revised.endingBalances.map((b) => {
-        const key = bucketKey(b.tenantId, b.sku);
-        skuKeys.add(key);
+        const key = keyOf(b);
         return [key, b] as const;
       })
     );
 
     const skuDiffs: SkuValuationDiff[] = [...skuKeys]
-      .sort()
-      .map((key) => {
-        const [tenantId = '', sku = ''] = key.split('::');
+      .sort(([, a], [, b]) => {
+        const aSku = `${a.tenantId}::${a.sku}`;
+        const bSku = `${b.tenantId}::${b.sku}`;
+        if (aSku !== bSku) return aSku < bSku ? -1 : 1;
+        return compareWarehouseIds(a.warehouseId, b.warehouseId);
+      })
+      .map(([key, { tenantId, sku, warehouseId }]) => {
         const bCogs = baseSkuCogs.get(key) ?? 0;
         const rCogs = revSkuCogs.get(key) ?? 0;
         const bBal = baseBalances.get(key);
@@ -390,6 +449,7 @@ export class ValuationEngine {
         return {
           tenantId,
           sku,
+          ...warehouseField(warehouseId),
           baselineCogsMinorUnits: bCogs,
           revisedCogsMinorUnits: rCogs,
           cogsDeltaMinorUnits: rCogs - bCogs,
@@ -415,6 +475,7 @@ export class ValuationEngine {
           status: 'ADDED',
           tenantId: r.tenantId,
           sku: r.sku,
+          ...warehouseField(r.warehouseId ?? null),
           baselineCogsMinorUnits: 0,
           revisedCogsMinorUnits: r.cogsMinorUnits,
           cogsDeltaMinorUnits: r.cogsMinorUnits
@@ -426,6 +487,7 @@ export class ValuationEngine {
           status: 'REMOVED',
           tenantId: b.tenantId,
           sku: b.sku,
+          ...warehouseField(b.warehouseId ?? null),
           baselineCogsMinorUnits: b.cogsMinorUnits,
           revisedCogsMinorUnits: 0,
           cogsDeltaMinorUnits: -b.cogsMinorUnits
@@ -436,12 +498,16 @@ export class ValuationEngine {
       const changed =
         bLine.cogsMinorUnits !== rLine.cogsMinorUnits ||
         bLine.receiptValueMinorUnits !== rLine.receiptValueMinorUnits ||
-        bLine.quantityBase !== rLine.quantityBase;
+        bLine.quantityBase !== rLine.quantityBase ||
+        bLine.warehouseId !== rLine.warehouseId ||
+        bLine.transfer?.fromWarehouseId !== rLine.transfer?.fromWarehouseId ||
+        bLine.transfer?.transferredValueMinorUnits !== rLine.transfer?.transferredValueMinorUnits;
       return {
         eventId,
         status: changed ? 'MODIFIED' : 'UNCHANGED',
         tenantId: rLine.tenantId,
         sku: rLine.sku,
+        ...warehouseField(rLine.warehouseId ?? null),
         baselineCogsMinorUnits: bLine.cogsMinorUnits,
         revisedCogsMinorUnits: rLine.cogsMinorUnits,
         cogsDeltaMinorUnits: rLine.cogsMinorUnits - bLine.cogsMinorUnits
@@ -505,8 +571,8 @@ export class ValuationEngine {
     occurredAtUtc: string,
     timezone: string,
     policy: ValuationPolicyConfig,
-    getOrCreateBucket: (tenantId: string, sku: string, baseUnit?: string) => TenantSkuBucket,
-    recordAudit: (entry: Omit<AuditEntrySnapshot, 'sequence'>) => void
+    getOrCreateBucket: BucketProvider,
+    recordAudit: AuditRecorder
   ): ValuationLineItem {
     const qty = policy.normalizeQuantity(event.sku, event.quantity, event.unit);
     if (qty.isZero()) {
@@ -547,6 +613,7 @@ export class ValuationEngine {
       layerId,
       tenantId: event.tenantId,
       sku: event.sku,
+      warehouseId: event.warehouseId,
       receivedAt: occurredAtUtc,
       timezone,
       originalQuantity: qty.baseValueString,
@@ -563,7 +630,9 @@ export class ValuationEngine {
       }
     });
 
-    const bucket = getOrCreateBucket(event.tenantId, event.sku, qty.baseUnit);
+    const bucket = getOrCreateBucket(
+      event.tenantId, event.sku, normalizeWarehouseId(event.warehouseId), qty.baseUnit
+    );
 
     recordAudit({
       timestampUtc: occurredAtUtc,
@@ -576,6 +645,7 @@ export class ValuationEngine {
       message: `Ingested receipt layer "${layer.layerId}" for ${qty.baseValueString} ${qty.baseUnit} @ ${event.unitCostMinorUnits} ${policy.currency} (total ${totalCostMinorUnits})`
     });
 
+    this.registerNewLayer(bucket, layer);
     const settlement = this.settleNegativeBalance(
       bucket, layer, policy, event.eventId, occurredAtUtc, timezone, recordAudit
     );
@@ -586,6 +656,7 @@ export class ValuationEngine {
       eventType: 'RECEIPT',
       tenantId: event.tenantId,
       sku: event.sku,
+      ...warehouseField(bucket.warehouseId),
       occurredAtUtc,
       timezone,
       quantityBase: qty.baseValueString,
@@ -602,8 +673,8 @@ export class ValuationEngine {
     occurredAtUtc: string,
     timezone: string,
     policy: ValuationPolicyConfig,
-    getOrCreateBucket: (tenantId: string, sku: string, baseUnit?: string) => TenantSkuBucket,
-    recordAudit: (entry: Omit<AuditEntrySnapshot, 'sequence'>) => void
+    getOrCreateBucket: BucketProvider,
+    recordAudit: AuditRecorder
   ): ValuationLineItem {
     const qty = policy.normalizeQuantity(event.sku, event.quantity, event.unit);
     if (qty.isZero()) {
@@ -613,12 +684,14 @@ export class ValuationEngine {
       );
     }
 
-    const bucket = getOrCreateBucket(event.tenantId, event.sku, qty.baseUnit);
+    const bucket = getOrCreateBucket(
+      event.tenantId, event.sku, normalizeWarehouseId(event.warehouseId), qty.baseUnit
+    );
     const allocation = this.allocateFromBucket(
       bucket,
       qty,
       policy,
-      { tenantId: event.tenantId, sku: event.sku, occurredAtUtc, timezone },
+      { tenantId: event.tenantId, sku: event.sku, ...warehouseField(bucket.warehouseId), occurredAtUtc, timezone },
       true,
       event.eventId,
       recordAudit
@@ -643,6 +716,7 @@ export class ValuationEngine {
       eventType: 'ISSUE',
       tenantId: event.tenantId,
       sku: event.sku,
+      ...warehouseField(bucket.warehouseId),
       occurredAtUtc,
       timezone,
       quantityBase: qty.baseValueString,
@@ -659,8 +733,8 @@ export class ValuationEngine {
     occurredAtUtc: string,
     timezone: string,
     policy: ValuationPolicyConfig,
-    getOrCreateBucket: (tenantId: string, sku: string, baseUnit?: string) => TenantSkuBucket,
-    recordAudit: (entry: Omit<AuditEntrySnapshot, 'sequence'>) => void
+    getOrCreateBucket: BucketProvider,
+    recordAudit: AuditRecorder
   ): ValuationLineItem {
     const qty = policy.normalizeQuantity(event.sku, event.quantity, event.unit);
     if (qty.isZero()) {
@@ -670,12 +744,18 @@ export class ValuationEngine {
       );
     }
 
-    const bucket = getOrCreateBucket(event.tenantId, event.sku, qty.baseUnit);
+    const bucket = getOrCreateBucket(
+      event.tenantId, event.sku, normalizeWarehouseId(event.warehouseId), qty.baseUnit
+    );
 
     if (policy.returnRestockStrategy === 'RETURN_TO_LAYER' && event.targetLayerId) {
       const existingActive = bucket.book.find(event.targetLayerId);
       const existingArchived = bucket.archivedLayers.get(event.targetLayerId);
-      const targetLayer = existingActive ?? existingArchived;
+      // Stock may come back to a warehouse that never held the layer it was sold from.
+      const heldElsewhere = bucket.knownLayers
+        .get(event.targetLayerId)
+        ?.heldAt(bucket.warehouseId, Quantity.zero(qty.baseUnit), 0);
+      const targetLayer = existingActive ?? existingArchived ?? heldElsewhere;
 
       if (!targetLayer) {
         throw new DomainInvariantError(
@@ -703,7 +783,7 @@ export class ValuationEngine {
 
       let restoreVarianceMinorUnits = 0;
       if (existingActive) {
-        // A SKU with active layers never carries a negative balance (inflows settle it first).
+        // A bucket with active layers never carries a negative balance (inflows settle it first).
         bucket.book.replace(restoredLayer);
       } else {
         bucket.archivedLayers.delete(event.targetLayerId);
@@ -719,6 +799,7 @@ export class ValuationEngine {
         eventType: 'RETURN',
         tenantId: event.tenantId,
         sku: event.sku,
+        ...warehouseField(bucket.warehouseId),
         occurredAtUtc,
         timezone,
         quantityBase: qty.baseValueString,
@@ -750,6 +831,7 @@ export class ValuationEngine {
       layerId,
       tenantId: event.tenantId,
       sku: event.sku,
+      warehouseId: event.warehouseId,
       receivedAt: occurredAtUtc,
       timezone,
       originalQuantity: qty.baseValueString,
@@ -777,6 +859,7 @@ export class ValuationEngine {
       message: `Created return layer "${newLayer.layerId}" for ${qty.baseValueString} ${qty.baseUnit} @ ${unitCostMinorUnits} ${policy.currency}`
     });
 
+    this.registerNewLayer(bucket, newLayer);
     const settlement = this.settleNegativeBalance(
       bucket, newLayer, policy, event.eventId, occurredAtUtc, timezone, recordAudit
     );
@@ -787,6 +870,7 @@ export class ValuationEngine {
       eventType: 'RETURN',
       tenantId: event.tenantId,
       sku: event.sku,
+      ...warehouseField(bucket.warehouseId),
       occurredAtUtc,
       timezone,
       quantityBase: qty.baseValueString,
@@ -803,8 +887,8 @@ export class ValuationEngine {
     occurredAtUtc: string,
     timezone: string,
     policy: ValuationPolicyConfig,
-    getOrCreateBucket: (tenantId: string, sku: string, baseUnit?: string) => TenantSkuBucket,
-    recordAudit: (entry: Omit<AuditEntrySnapshot, 'sequence'>) => void
+    getOrCreateBucket: BucketProvider,
+    recordAudit: AuditRecorder
   ): ValuationLineItem {
     const rawDelta = new Decimal(event.quantityDelta);
     if (!rawDelta.isFinite() || rawDelta.isZero()) {
@@ -815,7 +899,9 @@ export class ValuationEngine {
     }
 
     const absQty = policy.normalizeQuantity(event.sku, rawDelta.abs().toFixed(), event.unit);
-    const bucket = getOrCreateBucket(event.tenantId, event.sku, absQty.baseUnit);
+    const bucket = getOrCreateBucket(
+      event.tenantId, event.sku, normalizeWarehouseId(event.warehouseId), absQty.baseUnit
+    );
 
     if (rawDelta.isPositive()) {
       const unitCostMinorUnits =
@@ -839,6 +925,7 @@ export class ValuationEngine {
         layerId,
         tenantId: event.tenantId,
         sku: event.sku,
+        warehouseId: event.warehouseId,
         receivedAt: occurredAtUtc,
         timezone,
         originalQuantity: absQty.baseValueString,
@@ -866,6 +953,7 @@ export class ValuationEngine {
         message: `Positive adjustment +${absQty.baseValueString} ${absQty.baseUnit} into "${adjLayer.layerId}" (${totalCostMinorUnits} ${policy.currency})`
       });
 
+      this.registerNewLayer(bucket, adjLayer);
       const settlement = this.settleNegativeBalance(
         bucket, adjLayer, policy, event.eventId, occurredAtUtc, timezone, recordAudit
       );
@@ -876,6 +964,7 @@ export class ValuationEngine {
         eventType: 'ADJUSTMENT',
         tenantId: event.tenantId,
         sku: event.sku,
+        ...warehouseField(bucket.warehouseId),
         occurredAtUtc,
         timezone,
         quantityBase: absQty.baseValueString,
@@ -893,7 +982,7 @@ export class ValuationEngine {
       bucket,
       absQty,
       policy,
-      { tenantId: event.tenantId, sku: event.sku, occurredAtUtc, timezone },
+      { tenantId: event.tenantId, sku: event.sku, ...warehouseField(bucket.warehouseId), occurredAtUtc, timezone },
       false,
       event.eventId,
       recordAudit
@@ -915,6 +1004,7 @@ export class ValuationEngine {
       eventType: 'ADJUSTMENT',
       tenantId: event.tenantId,
       sku: event.sku,
+      ...warehouseField(bucket.warehouseId),
       occurredAtUtc,
       timezone,
       quantityBase: `-${absQty.baseValueString}`,
@@ -927,12 +1017,122 @@ export class ValuationEngine {
   }
 
   /**
+   * Moves stock between two warehouses at cost. The source is drawn down by the active policy,
+   * and each drawn layer arrives as the same layer, so nothing is received or expensed. Only
+   * settling a negative balance at the destination can produce COGS (the usual variance).
+   */
+  private handleTransfer(
+    event: TransferMovementEvent,
+    occurredAtUtc: string,
+    timezone: string,
+    policy: ValuationPolicyConfig,
+    getOrCreateBucket: BucketProvider,
+    recordAudit: AuditRecorder
+  ): ValuationLineItem {
+    const fromWarehouseId = normalizeWarehouseId(event.fromWarehouseId, 'fromWarehouseId');
+    const toWarehouseId = normalizeWarehouseId(event.toWarehouseId, 'toWarehouseId');
+    if (toWarehouseId === null) {
+      throw new DomainInvariantError(
+        'INVALID_WAREHOUSE_ID',
+        `TRANSFER event "${event.eventId}" requires toWarehouseId`,
+        { eventId: event.eventId, fieldName: 'toWarehouseId' }
+      );
+    }
+    if (fromWarehouseId === toWarehouseId) {
+      throw new DomainInvariantError(
+        'SAME_WAREHOUSE_TRANSFER',
+        `TRANSFER event "${event.eventId}" has the same source and destination warehouse "${toWarehouseId}"`,
+        { eventId: event.eventId, warehouseId: toWarehouseId }
+      );
+    }
+    const qty = policy.normalizeQuantity(event.sku, event.quantity, event.unit);
+    if (qty.isZero()) {
+      throw new DomainInvariantError(
+        'ZERO_TRANSFER_QUANTITY',
+        `TRANSFER event "${event.eventId}" quantity must be greater than zero`
+      );
+    }
+
+    const source = getOrCreateBucket(event.tenantId, event.sku, fromWarehouseId, qty.baseUnit);
+    const destination = getOrCreateBucket(event.tenantId, event.sku, toWarehouseId, qty.baseUnit);
+
+    // Always needs stock on hand, even under allowNegativeInventory: a shortfall has no layer to move.
+    const allocation = source.book.allocate(qty, {
+      tenantId: event.tenantId,
+      sku: event.sku,
+      ...warehouseField(fromWarehouseId),
+      occurredAtUtc,
+      timezone
+    });
+    this.applyAllocation(source, allocation, false);
+
+    let varianceMinorUnits = 0;
+    for (const dep of allocation.depletions) {
+      recordAudit({
+        timestampUtc: occurredAtUtc,
+        timezone,
+        eventId: event.eventId,
+        tenantId: event.tenantId,
+        sku: event.sku,
+        warehouseId: toWarehouseId,
+        action: 'LAYER_TRANSFERRED',
+        layerId: dep.layerId,
+        message: `Transferred ${dep.quantityDepleted} ${dep.baseUnit} of "${dep.layerId}" from ${fromWarehouseId === null ? 'unassigned stock' : `warehouse "${fromWarehouseId}"`} to warehouse "${toWarehouseId}" at cost ${dep.totalCostMinorUnits} ${policy.currency}`,
+        details: {
+          fromWarehouseId,
+          toWarehouseId,
+          quantity: dep.quantityDepleted,
+          transferredValueMinorUnits: dep.totalCostMinorUnits
+        }
+      });
+
+      const arriving = source.knownLayers
+        .get(dep.layerId)!
+        .heldAt(toWarehouseId, Quantity.fromBase(dep.quantityDepleted, dep.baseUnit), dep.totalCostMinorUnits);
+      const settlement = this.settleNegativeBalance(
+        destination, arriving, policy, event.eventId, occurredAtUtc, timezone, recordAudit
+      );
+      varianceMinorUnits += settlement.varianceMinorUnits;
+      // Under weighted average the stock arrives at the source's average, not the receipt cost.
+      destination.lastInflowUnitCostMinorUnits = dep.unitCostMinorUnits;
+
+      if (destination.book.has(dep.layerId)) {
+        destination.book.merge(settlement.layer);
+      } else {
+        destination.archivedLayers.delete(dep.layerId);
+        this.placeInflowLayer(destination, settlement.layer);
+      }
+    }
+
+    return {
+      eventId: event.eventId,
+      eventType: 'TRANSFER',
+      tenantId: event.tenantId,
+      sku: event.sku,
+      warehouseId: toWarehouseId,
+      occurredAtUtc,
+      timezone,
+      quantityBase: qty.baseValueString,
+      baseUnit: qty.baseUnit,
+      cogsMinorUnits: varianceMinorUnits,
+      receiptValueMinorUnits: 0,
+      depletions: allocation.depletions,
+      createdLayerId: null,
+      transfer: {
+        fromWarehouseId,
+        toWarehouseId,
+        transferredValueMinorUnits: allocation.totalCostMinorUnits
+      }
+    };
+  }
+
+  /**
    * Depletes `requested` from a bucket via the active policy and applies the result.
    * Under allowNegativeInventory, any quantity beyond what is on hand is issued at the
    * SKU's last known unit cost and carried as a negative balance until an inflow settles it.
    */
   private allocateFromBucket(
-    bucket: TenantSkuBucket,
+    bucket: StockBucket,
     requested: Quantity,
     policy: ValuationPolicyConfig,
     context: AllocationContext,
@@ -984,7 +1184,7 @@ export class ValuationEngine {
       valueMinorUnits: (bucket.negativeBalance?.valueMinorUnits ?? 0) + shortfallValueMinorUnits
     };
 
-    const layerId = negativeBalanceLayerId(context.tenantId, context.sku);
+    const layerId = negativeBalanceLayerId(bucket);
     depletions.push({
       layerId,
       quantityDepleted: shortfall.toFixed(),
@@ -1013,7 +1213,7 @@ export class ValuationEngine {
   }
 
   private applyAllocation(
-    bucket: TenantSkuBucket,
+    bucket: StockBucket,
     allocation: AllocationResult,
     updateLastDepletedCost: boolean
   ): void {
@@ -1032,7 +1232,7 @@ export class ValuationEngine {
    * provisional cost is returned as a variance for the settling line.
    */
   private settleNegativeBalance(
-    bucket: TenantSkuBucket,
+    bucket: StockBucket,
     layer: CostLayer,
     policy: ValuationPolicyConfig,
     eventId: string,
@@ -1072,6 +1272,7 @@ export class ValuationEngine {
       eventId,
       tenantId: bucket.tenantId,
       sku: bucket.sku,
+      ...warehouseField(bucket.warehouseId),
       action: 'NEGATIVE_BALANCE_SETTLED',
       layerId: layer.layerId,
       message: `Settled ${covered.toFixed()} ${layer.baseUnit} of negative balance from "${layer.layerId}" at ${depletion.totalCostMinorUnits} vs provisional ${clearedProvisionalMinorUnits} ${policy.currency} (variance ${varianceMinorUnits})`,
@@ -1087,17 +1288,51 @@ export class ValuationEngine {
     return { layer: remainingLayer, varianceMinorUnits };
   }
 
-  private placeInflowLayer(bucket: TenantSkuBucket, layer: CostLayer): void {
+  /** Claims the id of a layer created by a movement; ids are unique per (tenant, SKU) across warehouses. */
+  private registerNewLayer(bucket: StockBucket, layer: CostLayer): void {
+    if (bucket.knownLayers.has(layer.layerId)) {
+      throw this.duplicateLayerId(bucket, layer);
+    }
+    bucket.knownLayers.set(layer.layerId, layer);
+  }
+
+  /**
+   * Opening balances may list one layer in several warehouses (it was split by transfers),
+   * but every part must describe the same original receipt.
+   */
+  private registerOpeningLayer(bucket: StockBucket, layer: CostLayer): void {
+    if (bucket.book.has(layer.layerId) || bucket.archivedLayers.has(layer.layerId)) {
+      throw this.duplicateLayerId(bucket, layer);
+    }
+    const known = bucket.knownLayers.get(layer.layerId);
+    if (!known) {
+      bucket.knownLayers.set(layer.layerId, layer);
+      return;
+    }
     if (
-      bucket.archivedLayers.has(layer.layerId) ||
-      bucket.book.has(layer.layerId)
+      known.receivedAt !== layer.receivedAt ||
+      known.unitCost.minorUnits !== layer.unitCost.minorUnits ||
+      known.metadata.lotNumber !== layer.metadata.lotNumber ||
+      known.metadata.serialNumber !== layer.metadata.serialNumber ||
+      known.metadata.expiresAt !== layer.metadata.expiresAt
     ) {
       throw new DomainInvariantError(
-        'DUPLICATE_LAYER_ID',
-        `Layer id "${layer.layerId}" is already used for tenant "${bucket.tenantId}" SKU "${bucket.sku}"`,
+        'LAYER_ORIGIN_CONFLICT',
+        `Opening layer "${layer.layerId}" for tenant "${bucket.tenantId}" SKU "${bucket.sku}" appears in several warehouses with a different received date, unit cost, lot, serial or expiry; use distinct layer ids for distinct receipts`,
         { tenantId: bucket.tenantId, sku: bucket.sku, layerId: layer.layerId }
       );
     }
+  }
+
+  private duplicateLayerId(bucket: StockBucket, layer: CostLayer): DomainInvariantError {
+    return new DomainInvariantError(
+      'DUPLICATE_LAYER_ID',
+      `Layer id "${layer.layerId}" is already used for tenant "${bucket.tenantId}" SKU "${bucket.sku}"`,
+      { tenantId: bucket.tenantId, sku: bucket.sku, layerId: layer.layerId }
+    );
+  }
+
+  private placeInflowLayer(bucket: StockBucket, layer: CostLayer): void {
     if (layer.isDepleted()) {
       bucket.archivedLayers.set(layer.layerId, layer);
     } else {

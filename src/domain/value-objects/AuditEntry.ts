@@ -22,6 +22,7 @@ export class AuditEntry {
       eventId: props.eventId,
       tenantId: props.tenantId,
       sku: props.sku,
+      ...(props.warehouseId === undefined ? {} : { warehouseId: props.warehouseId }),
       action: props.action,
       layerId: props.layerId,
       message: props.message,
