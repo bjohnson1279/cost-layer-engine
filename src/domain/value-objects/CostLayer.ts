@@ -9,7 +9,7 @@ import type {
 import { assertValidIanaTimezone, assertValidUtcTimestamp } from '../utils/timestamp.js';
 import { normalizeWarehouseId, warehouseField } from '../utils/warehouse.js';
 import { Money } from './Money.js';
-import { UnitCost, assertValidUnitCost } from './UnitCost.js';
+import { UnitCost, assertValidUnitCost, roundUnitCost } from './UnitCost.js';
 import { Quantity } from './Quantity.js';
 
 export interface LayerDepletionOutcome {
@@ -27,7 +27,10 @@ export class CostLayer {
   public readonly timezone: string;
   public readonly originalQuantity: Quantity;
   public readonly remainingQuantity: Quantity;
+  /** Purchase cost per unit, without landed cost. */
   public readonly unitCost: UnitCost;
+  /** Landed cost per unit on top of the purchase cost; negative after a net credit. */
+  public readonly landedUnitCostMinorUnits: number;
   public readonly remainingValue: Money;
   public readonly metadata: CostLayerMetadata;
 
@@ -42,7 +45,8 @@ export class CostLayer {
     unitCost: UnitCost,
     remainingValue: Money,
     metadata: CostLayerMetadata,
-    warehouseId: string | null
+    warehouseId: string | null,
+    landedUnitCostMinorUnits: number
   ) {
     this.layerId = layerId;
     this.tenantId = tenantId;
@@ -53,6 +57,7 @@ export class CostLayer {
     this.originalQuantity = originalQuantity;
     this.remainingQuantity = remainingQuantity;
     this.unitCost = unitCost;
+    this.landedUnitCostMinorUnits = landedUnitCostMinorUnits;
     this.remainingValue = remainingValue;
     this.metadata = Object.freeze({ ...metadata });
     Object.freeze(this);
@@ -95,6 +100,11 @@ export class CostLayer {
       remainingValue.currency,
       `Layer "${snapshot.layerId}" unitCostMinorUnits`
     );
+    const landedUnitCostMinorUnits = snapshot.landedUnitCostMinorUnits ?? 0;
+    assertValidUnitCost(
+      new Decimal(unitCost.minorUnits).plus(landedUnitCostMinorUnits).toNumber(),
+      `Layer "${snapshot.layerId}" unitCostMinorUnits + landedUnitCostMinorUnits`
+    );
     if (remainingValue.isNegative()) {
       throw new DomainInvariantError(
         'NEGATIVE_LAYER_VALUE',
@@ -118,8 +128,38 @@ export class CostLayer {
         receiptReference: snapshot.metadata?.receiptReference ?? null,
         expiresAt
       },
-      normalizeWarehouseId(snapshot.warehouseId)
+      normalizeWarehouseId(snapshot.warehouseId),
+      landedUnitCostMinorUnits
     );
+  }
+
+  /** A copy with a different balance; identity, dates, costs, lot and expiry are kept. */
+  private copy(changes: {
+    readonly originalQuantity?: Quantity;
+    readonly remainingQuantity?: Quantity;
+    readonly remainingValue?: Money;
+    readonly warehouseId?: string | null;
+    readonly landedUnitCostMinorUnits?: number;
+  }): CostLayer {
+    return new CostLayer(
+      this.layerId,
+      this.tenantId,
+      this.sku,
+      this.receivedAt,
+      this.timezone,
+      changes.originalQuantity ?? this.originalQuantity,
+      changes.remainingQuantity ?? this.remainingQuantity,
+      this.unitCost,
+      changes.remainingValue ?? this.remainingValue,
+      this.metadata,
+      changes.warehouseId === undefined ? this.warehouseId : changes.warehouseId,
+      changes.landedUnitCostMinorUnits ?? this.landedUnitCostMinorUnits
+    );
+  }
+
+  /** Purchase cost plus landed cost, per unit. */
+  public get fullUnitCostMinorUnits(): number {
+    return new Decimal(this.unitCost.minorUnits).plus(this.landedUnitCostMinorUnits).toNumber();
   }
 
   public get baseUnit(): string {
@@ -176,25 +216,13 @@ export class CostLayer {
       this.currency
     );
 
-    const remainingLayer = new CostLayer(
-      this.layerId,
-      this.tenantId,
-      this.sku,
-      this.receivedAt,
-      this.timezone,
-      this.originalQuantity,
-      nextRemainingQty,
-      this.unitCost,
-      nextRemainingValue,
-      this.metadata,
-      this.warehouseId
-    );
+    const remainingLayer = this.copy({ remainingQuantity: nextRemainingQty, remainingValue: nextRemainingValue });
 
     const depletion: LayerDepletionRecord = {
       layerId: this.layerId,
       quantityDepleted: consumeQty.baseValueString,
       baseUnit: this.baseUnit,
-      unitCostMinorUnits: this.unitCost.minorUnits,
+      unitCostMinorUnits: this.fullUnitCostMinorUnits,
       totalCostMinorUnits: consumedMinorUnits,
       remainingQuantityAfter: nextRemainingQty.baseValueString,
       partialSplit: !isFullDepletion,
@@ -223,7 +251,7 @@ export class CostLayer {
 
     const unitCostToUse =
       overrideUnitCostMinorUnits === undefined
-        ? this.unitCost.minorUnits
+        ? this.fullUnitCostMinorUnits
         : assertValidUnitCost(overrideUnitCostMinorUnits);
     const addedMinorUnits = Money.roundDecimalToMinorUnits(
       new Decimal(unitCostToUse).mul(quantityToRestore.baseValue),
@@ -235,19 +263,11 @@ export class CostLayer {
       this.currency
     );
 
-    const restoredLayer = new CostLayer(
-      this.layerId,
-      this.tenantId,
-      this.sku,
-      this.receivedAt,
-      this.timezone,
-      nextOriginalQty,
-      nextRemainingQty,
-      this.unitCost,
-      nextRemainingValue,
-      this.metadata,
-      this.warehouseId
-    );
+    const restoredLayer = this.copy({
+      originalQuantity: nextOriginalQty,
+      remainingQuantity: nextRemainingQty,
+      remainingValue: nextRemainingValue
+    });
 
     return { restoredLayer, restoredValueMinorUnits: addedMinorUnits };
   }
@@ -270,23 +290,11 @@ export class CostLayer {
         `Depleted layer "${this.layerId}" cannot carry remaining value`
       );
     }
-    return new CostLayer(
-      this.layerId,
-      this.tenantId,
-      this.sku,
-      this.receivedAt,
-      this.timezone,
-      this.originalQuantity,
-      this.remainingQuantity,
-      this.unitCost,
-      nextRemainingValue,
-      this.metadata,
-      this.warehouseId
-    );
+    return this.copy({ remainingValue: nextRemainingValue });
   }
 
   /**
-   * The same layer as held by another warehouse: identity, received date, unit cost, lot and
+   * The same layer as held by another warehouse: identity, received date, costs, lot and
    * expiry are unchanged, and only the balance held there differs.
    */
   public heldAt(
@@ -294,19 +302,34 @@ export class CostLayer {
     remainingQuantity: Quantity,
     remainingValueMinorUnits: number
   ): CostLayer {
-    return new CostLayer(
-      this.layerId,
-      this.tenantId,
-      this.sku,
-      this.receivedAt,
-      this.timezone,
-      remainingQuantity.gt(this.originalQuantity) ? remainingQuantity : this.originalQuantity,
+    return this.copy({
+      originalQuantity: remainingQuantity.gt(this.originalQuantity) ? remainingQuantity : this.originalQuantity,
       remainingQuantity,
-      this.unitCost,
-      Money.fromMinorUnits(remainingValueMinorUnits, this.currency),
-      this.metadata,
+      remainingValue: Money.fromMinorUnits(remainingValueMinorUnits, this.currency),
       warehouseId
+    });
+  }
+
+  /** Adds a landed cost charge (or credit) to the value on hand and to the unit cost. */
+  public withLandedCostAdded(
+    valueMinorUnits: number,
+    perUnitMinorUnits: Decimal,
+    roundingMode: RoundingMode
+  ): CostLayer {
+    return this.withRemainingValue(this.remainingValueMinorUnits + valueMinorUnits).withLandedUnitCost(
+      perUnitMinorUnits.plus(this.landedUnitCostMinorUnits),
+      roundingMode
     );
+  }
+
+  /** Sets the landed cost per unit. A credit cannot take the full unit cost below zero. */
+  public withLandedUnitCost(perUnitMinorUnits: Decimal.Value, roundingMode: RoundingMode): CostLayer {
+    return this.copy({
+      landedUnitCostMinorUnits: Math.max(
+        roundUnitCost(perUnitMinorUnits, roundingMode),
+        0 - this.unitCost.minorUnits
+      )
+    });
   }
 
   public toSnapshot(): CostLayerSnapshot {
@@ -321,6 +344,7 @@ export class CostLayer {
       remainingQuantity: this.remainingQuantity.baseValueString,
       baseUnit: this.baseUnit,
       unitCostMinorUnits: this.unitCost.minorUnits,
+      ...(this.landedUnitCostMinorUnits === 0 ? {} : { landedUnitCostMinorUnits: this.landedUnitCostMinorUnits }),
       remainingValueMinorUnits: this.remainingValue.minorUnits,
       currency: this.currency,
       metadata: { ...this.metadata }

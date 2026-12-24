@@ -60,6 +60,11 @@ export class LayerBook {
     return this.layers.find((l) => l.layerId === layerId);
   }
 
+  /** Like {@link find}, but by draw-order key, so it stays fast with many open layers. */
+  public findActive(layer: CostLayer): CostLayer | undefined {
+    return this.layerIds.has(layer.layerId) ? this.locate(layer).held : undefined;
+  }
+
   /** Adds a non-depleted layer at its place in draw order (after any equal keys). */
   public insert(layer: CostLayer): void {
     if (layer.isDepleted()) {
@@ -73,19 +78,57 @@ export class LayerBook {
 
   /** Adds an arriving part of a layer to the part already active here, which has the same draw-order key. */
   public merge(arriving: CostLayer): void {
-    // The draw order is total (it ends in layerId), so the match sits just before the insertion point.
-    const index = this.insertionIndex(arriving) - 1;
-    const held = this.layers[index];
-    if (held?.layerId !== arriving.layerId) {
-      throw new DomainInvariantError('LAYER_NOT_ACTIVE', `Layer "${arriving.layerId}" is not active`);
-    }
-    this.layers[index] = held.heldAt(
+    const { index, held } = this.locate(arriving);
+    const quantity = held.remainingQuantity.add(arriving.remainingQuantity);
+    const merged = held.heldAt(
       held.warehouseId,
-      held.remainingQuantity.add(arriving.remainingQuantity),
+      quantity,
       held.remainingValueMinorUnits + arriving.remainingValueMinorUnits
     );
+    // Freight on a transfer lands on one part only, so the parts can differ in landed cost.
+    this.layers[index] =
+      held.landedUnitCostMinorUnits === arriving.landedUnitCostMinorUnits || quantity.isZero()
+        ? merged
+        : merged.withLandedUnitCost(
+            held.remainingQuantity.baseValue
+              .mul(held.landedUnitCostMinorUnits)
+              .plus(arriving.remainingQuantity.baseValue.mul(arriving.landedUnitCostMinorUnits))
+              .div(quantity.baseValue),
+            this.policy.roundingMode
+          );
     this.totalQuantity = this.totalQuantity.plus(arriving.remainingQuantity.baseValue);
     this.totalValue += arriving.remainingValueMinorUnits;
+  }
+
+  /** Adds a landed cost charge (or credit) to the part of `layer` that is active here. */
+  public addLandedCost(layer: CostLayer, valueMinorUnits: number, perUnitMinorUnits: Decimal): void {
+    const { index, held } = this.locate(layer);
+    const nextValue = (this.pooled ? this.totalValue : held.remainingValueMinorUnits) + valueMinorUnits;
+    if (nextValue < 0) {
+      throw new DomainInvariantError(
+        'LANDED_COST_CREDIT_EXCEEDS_VALUE',
+        `A landed cost credit of ${-valueMinorUnits} is more than the value of the stock of layer "${layer.layerId}" on hand`,
+        { layerId: layer.layerId, valueMinorUnits }
+      );
+    }
+    // Under weighted average the value belongs to the pool, not to the layer.
+    this.layers[index] = held.withLandedCostAdded(
+      this.pooled ? 0 : valueMinorUnits,
+      perUnitMinorUnits,
+      this.policy.roundingMode
+    );
+    this.totalValue += valueMinorUnits;
+  }
+
+  /** Finds the active part of a layer by its draw-order key. */
+  private locate(layer: CostLayer): { readonly index: number; readonly held: CostLayer } {
+    // The draw order is total (it ends in layerId), so the match sits just before the insertion point.
+    const index = this.insertionIndex(layer) - 1;
+    const held = this.layers[index];
+    if (held?.layerId !== layer.layerId) {
+      throw new DomainInvariantError('LAYER_NOT_ACTIVE', `Layer "${layer.layerId}" is not active`);
+    }
+    return { index, held };
   }
 
   private insertionIndex(layer: CostLayer): number {

@@ -23,7 +23,7 @@ import {
   assertValidUtcTimestamp,
   compareUtcTimestamps
 } from '../utils/timestamp.js';
-import { normalizeWarehouseId, warehouseField } from '../utils/warehouse.js';
+import { compareWarehouseIds, normalizeWarehouseId, warehouseField } from '../utils/warehouse.js';
 import { AuditEntry } from '../value-objects/AuditEntry.js';
 import { CostLayer } from '../value-objects/CostLayer.js';
 import { Money } from '../value-objects/Money.js';
@@ -31,36 +31,17 @@ import { assertValidUnitCost, roundUnitCost } from '../value-objects/UnitCost.js
 import { Quantity } from '../value-objects/Quantity.js';
 import { ValuationPolicyConfig } from '../value-objects/ValuationPolicyConfig.js';
 import { KitValuationService } from './KitValuationService.js';
+import { LandedCostService, type TargetableMovement } from './LandedCostService.js';
 import { LayerAllocator } from './LayerAllocator.js';
 import { LayerBook } from './LayerBook.js';
 import type { AllocationContext, AllocationResult } from './PolicyRegistry.js';
-
-/** Stock and cost state of one SKU in one warehouse. */
-interface StockBucket {
-  readonly tenantId: string;
-  readonly sku: string;
-  /** Null for stock not assigned to a warehouse. */
-  readonly warehouseId: string | null;
-  readonly baseUnit: string;
-  /** Active layers in policy draw order, with running totals. */
-  readonly book: LayerBook;
-  archivedLayers: Map<string, CostLayer>;
-  /**
-   * Every layer id ever used for this (tenant, SKU), shared by all its warehouses. A layer
-   * keeps its id when it is transferred, so one id always means one original receipt.
-   */
-  readonly knownLayers: Map<string, CostLayer>;
-  lastDepletedUnitCostMinorUnits: number | null;
-  /** Unit cost of the most recent layer that entered this bucket (cost basis fallback for negative inventory). */
-  lastInflowUnitCostMinorUnits: number | null;
-  /** Units issued beyond zero under allowNegativeInventory, and their provisional value. */
-  negativeBalance: NegativeBalance | null;
-}
-
-interface NegativeBalance {
-  readonly quantity: Decimal;
-  readonly valueMinorUnits: number;
-}
+import {
+  addToCohort,
+  drawFromCohorts,
+  type SkuState,
+  type StockBucket,
+  type TransferCohort
+} from './StockBucket.js';
 
 interface BucketAllocation {
   readonly depletions: readonly LayerDepletionRecord[];
@@ -87,13 +68,6 @@ function bucketKey(tenantId: string, sku: string, warehouseId: string | null): s
   return JSON.stringify([tenantId, sku, warehouseId]);
 }
 
-function compareWarehouseIds(a: string | null, b: string | null): number {
-  if (a === b) return 0;
-  if (a === null) return -1;
-  if (b === null) return 1;
-  return a.localeCompare(b);
-}
-
 const NEGATIVE_BALANCE_LAYER_PREFIX = 'NEGATIVE:';
 
 function negativeBalanceLayerId(bucket: StockBucket): string {
@@ -108,6 +82,7 @@ function isNegativeBalanceLayerId(layerId: string): boolean {
 export class ValuationEngine {
   private readonly allocator: LayerAllocator;
   private readonly kitService: KitValuationService;
+  private readonly landedCostService = new LandedCostService();
 
   constructor(
     allocator: LayerAllocator = new LayerAllocator(),
@@ -120,7 +95,7 @@ export class ValuationEngine {
   public calculate(input: ValuationInput): ValuationLedger {
     const policy = ValuationPolicyConfig.create(input.policy);
     const buckets = new Map<string, StockBucket>();
-    const knownLayersBySku = new Map<string, Map<string, CostLayer>>();
+    const skuStates = new Map<string, SkuState>();
     const auditTrail: AuditEntrySnapshot[] = [];
     let auditSeq = 1;
 
@@ -136,10 +111,10 @@ export class ValuationEngine {
         return existing;
       }
       const skuKey = bucketKey(tenantId, sku, null);
-      let knownLayers = knownLayersBySku.get(skuKey);
-      if (!knownLayers) {
-        knownLayers = new Map();
-        knownLayersBySku.set(skuKey, knownLayers);
+      let shared = skuStates.get(skuKey);
+      if (!shared) {
+        shared = { knownLayers: new Map(), buckets: [], transferCohorts: new Map() };
+        skuStates.set(skuKey, shared);
       }
       const created: StockBucket = {
         tenantId,
@@ -148,12 +123,13 @@ export class ValuationEngine {
         baseUnit: (baseUnit ?? policy.getBaseUnitForSku(sku)).trim().toUpperCase(),
         book: new LayerBook(policy, (layers, qty, p, ctx) => this.allocator.allocate(layers, qty, p, ctx)),
         archivedLayers: new Map(),
-        knownLayers,
+        shared,
         lastDepletedUnitCostMinorUnits: null,
         lastInflowUnitCostMinorUnits: null,
         negativeBalance: null
       };
       buckets.set(key, created);
+      shared.buckets.push(created);
       return created;
     };
 
@@ -165,7 +141,7 @@ export class ValuationEngine {
       }
       const bucket = getOrCreateBucket(layer.tenantId, layer.sku, layer.warehouseId, layer.baseUnit);
       this.registerOpeningLayer(bucket, layer);
-      bucket.lastInflowUnitCostMinorUnits = layer.unitCost.minorUnits;
+      bucket.lastInflowUnitCostMinorUnits = layer.fullUnitCostMinorUnits;
       this.placeInflowLayer(bucket, layer);
       recordAnyAudit({
         timestampUtc: layer.receivedAt,
@@ -199,6 +175,16 @@ export class ValuationEngine {
       seenEventIds.add(event.eventId);
     }
 
+    // Movements that a LANDED_COST targets by event id; only these need to be remembered.
+    const targetedEventIds = new Set(
+      input.events.flatMap((event) =>
+        event.type === 'LANDED_COST'
+          ? (event.targets ?? []).flatMap((target) => ('eventId' in target ? [target.eventId] : []))
+          : []
+      )
+    );
+    const targetableMovements = new Map<string, TargetableMovement>();
+
     indexedEvents.sort((a, b) => {
       const cmp = compareUtcTimestamps(a.occurredAtUtc, b.occurredAtUtc);
       if (cmp !== 0) return cmp;
@@ -214,9 +200,36 @@ export class ValuationEngine {
     // 3. Process events sequentially
     for (const { event, occurredAtUtc, timezone } of indexedEvents) {
       if (event.type === 'TRANSFER') {
-        const line = this.handleTransfer(event, occurredAtUtc, timezone, policy, getOrCreateBucket, recordAnyAudit);
+        const { line, cohorts } = this.handleTransfer(
+          event, occurredAtUtc, timezone, policy, getOrCreateBucket, recordAnyAudit, targetedEventIds.has(event.eventId)
+        );
+        if (targetedEventIds.has(event.eventId)) {
+          targetableMovements.set(event.eventId, {
+            tenantId: event.tenantId,
+            sku: event.sku,
+            warehouseId: line.warehouseId ?? null,
+            stock: { cohorts }
+          });
+        }
         totalCogsMinorUnits += line.cogsMinorUnits;
         lineItems.push(line);
+        continue;
+      }
+
+      if (event.type === 'LANDED_COST') {
+        const lines = this.landedCostService.apply(event, {
+          policy,
+          occurredAtUtc,
+          timezone,
+          findSku: (tenantId, sku) => skuStates.get(bucketKey(tenantId, sku, null)),
+          findMovement: (eventId) => targetableMovements.get(eventId),
+          recordAudit: recordAnyAudit
+        });
+        for (const line of lines) {
+          totalReceiptsMinorUnits += line.receiptValueMinorUnits;
+          totalCogsMinorUnits += line.cogsMinorUnits;
+          lineItems.push(line);
+        }
         continue;
       }
 
@@ -226,6 +239,14 @@ export class ValuationEngine {
 
       if (event.type === 'RECEIPT') {
         const line = this.handleReceipt(event, occurredAtUtc, timezone, policy, getOrCreateBucket, recordAudit);
+        if (targetedEventIds.has(event.eventId)) {
+          targetableMovements.set(event.eventId, {
+            tenantId: event.tenantId,
+            sku: event.sku,
+            warehouseId,
+            stock: { layerId: line.createdLayerId! }
+          });
+        }
         totalReceiptsMinorUnits += line.receiptValueMinorUnits;
         totalCogsMinorUnits += line.cogsMinorUnits;
         lineItems.push(line);
@@ -462,13 +483,17 @@ export class ValuationEngine {
         };
       });
 
-    const baseEventsMap = new Map(baseline.lineItems.map((l) => [l.eventId, l] as const));
-    const revEventsMap = new Map(revised.lineItems.map((l) => [l.eventId, l] as const));
-    const allEventIds = [...new Set([...baseEventsMap.keys(), ...revEventsMap.keys()])];
+    // A LANDED_COST has one line per layer it covers; every other event has one line.
+    const lineKey = (l: ValuationLineItem): string =>
+      JSON.stringify([l.eventId, ...(l.landedCost ? [l.sku, l.landedCost.targetEventId, l.landedCost.layerId] : [])]);
+    const baseEventsMap = new Map(baseline.lineItems.map((l) => [lineKey(l), l] as const));
+    const revEventsMap = new Map(revised.lineItems.map((l) => [lineKey(l), l] as const));
+    const allLineKeys = [...new Set([...baseEventsMap.keys(), ...revEventsMap.keys()])];
 
-    const eventDiffs: EventValuationDiff[] = allEventIds.map((eventId) => {
-      const b = baseEventsMap.get(eventId);
-      const r = revEventsMap.get(eventId);
+    const eventDiffs: EventValuationDiff[] = allLineKeys.map((key) => {
+      const b = baseEventsMap.get(key);
+      const r = revEventsMap.get(key);
+      const { eventId } = (r ?? b)!;
       if (!b && r) {
         return {
           eventId,
@@ -501,7 +526,8 @@ export class ValuationEngine {
         bLine.quantityBase !== rLine.quantityBase ||
         bLine.warehouseId !== rLine.warehouseId ||
         bLine.transfer?.fromWarehouseId !== rLine.transfer?.fromWarehouseId ||
-        bLine.transfer?.transferredValueMinorUnits !== rLine.transfer?.transferredValueMinorUnits;
+        bLine.transfer?.transferredValueMinorUnits !== rLine.transfer?.transferredValueMinorUnits ||
+        JSON.stringify(bLine.landedCost?.capitalized) !== JSON.stringify(rLine.landedCost?.capitalized);
       return {
         eventId,
         status: changed ? 'MODIFIED' : 'UNCHANGED',
@@ -752,7 +778,7 @@ export class ValuationEngine {
       const existingActive = bucket.book.find(event.targetLayerId);
       const existingArchived = bucket.archivedLayers.get(event.targetLayerId);
       // Stock may come back to a warehouse that never held the layer it was sold from.
-      const heldElsewhere = bucket.knownLayers
+      const heldElsewhere = bucket.shared.knownLayers
         .get(event.targetLayerId)
         ?.heldAt(bucket.warehouseId, Quantity.zero(qty.baseUnit), 0);
       const targetLayer = existingActive ?? existingArchived ?? heldElsewhere;
@@ -1020,6 +1046,7 @@ export class ValuationEngine {
    * Moves stock between two warehouses at cost. The source is drawn down by the active policy,
    * and each drawn layer arrives as the same layer, so nothing is received or expensed. Only
    * settling a negative balance at the destination can produce COGS (the usual variance).
+   * With `trackCohorts` the moved units are followed from here on, for a later LANDED_COST.
    */
   private handleTransfer(
     event: TransferMovementEvent,
@@ -1027,8 +1054,9 @@ export class ValuationEngine {
     timezone: string,
     policy: ValuationPolicyConfig,
     getOrCreateBucket: BucketProvider,
-    recordAudit: AuditRecorder
-  ): ValuationLineItem {
+    recordAudit: AuditRecorder,
+    trackCohorts: boolean
+  ): { readonly line: ValuationLineItem; readonly cohorts: readonly TransferCohort[] } {
     const fromWarehouseId = normalizeWarehouseId(event.fromWarehouseId, 'fromWarehouseId');
     const toWarehouseId = normalizeWarehouseId(event.toWarehouseId, 'toWarehouseId');
     if (toWarehouseId === null) {
@@ -1064,8 +1092,12 @@ export class ValuationEngine {
       occurredAtUtc,
       timezone
     });
-    this.applyAllocation(source, allocation, false);
+    const movedCohorts = this.applyAllocation(source, allocation, false);
+    const drawnLayers = new Map(
+      [...allocation.updatedLayers, ...allocation.depletedArchive].map((l) => [l.layerId, l] as const)
+    );
 
+    const cohorts: TransferCohort[] = [];
     let varianceMinorUnits = 0;
     for (const dep of allocation.depletions) {
       recordAudit({
@@ -1086,15 +1118,34 @@ export class ValuationEngine {
         }
       });
 
-      const arriving = source.knownLayers
+      const arriving = source.shared.knownLayers
         .get(dep.layerId)!
-        .heldAt(toWarehouseId, Quantity.fromBase(dep.quantityDepleted, dep.baseUnit), dep.totalCostMinorUnits);
+        .heldAt(toWarehouseId, Quantity.fromBase(dep.quantityDepleted, dep.baseUnit), dep.totalCostMinorUnits)
+        .withLandedUnitCost(drawnLayers.get(dep.layerId)!.landedUnitCostMinorUnits, policy.roundingMode);
       const settlement = this.settleNegativeBalance(
         destination, arriving, policy, event.eventId, occurredAtUtc, timezone, recordAudit
       );
       varianceMinorUnits += settlement.varianceMinorUnits;
       // Under weighted average the stock arrives at the source's average, not the receipt cost.
       destination.lastInflowUnitCostMinorUnits = dep.unitCostMinorUnits;
+
+      // Units used up settling a negative balance are gone; the rest arrive.
+      const arrived = settlement.layer.remainingQuantity.baseValue;
+      for (const [cohort, quantity] of movedCohorts.get(dep.layerId) ?? []) {
+        addToCohort(cohort, destination, quantity.mul(arrived).div(dep.quantityDepleted));
+      }
+      if (trackCohorts) {
+        const cohort: TransferCohort = {
+          layerId: dep.layerId,
+          quantity: new Decimal(dep.quantityDepleted),
+          unitCostMinorUnits: dep.unitCostMinorUnits,
+          held: new Map()
+        };
+        addToCohort(cohort, destination, arrived);
+        cohorts.push(cohort);
+        const tracked = source.shared.transferCohorts;
+        tracked.set(dep.layerId, [...(tracked.get(dep.layerId) ?? []), cohort]);
+      }
 
       if (destination.book.has(dep.layerId)) {
         destination.book.merge(settlement.layer);
@@ -1104,7 +1155,7 @@ export class ValuationEngine {
       }
     }
 
-    return {
+    const line: ValuationLineItem = {
       eventId: event.eventId,
       eventType: 'TRANSFER',
       tenantId: event.tenantId,
@@ -1124,6 +1175,7 @@ export class ValuationEngine {
         transferredValueMinorUnits: allocation.totalCostMinorUnits
       }
     };
+    return { line, cohorts };
   }
 
   /**
@@ -1212,11 +1264,12 @@ export class ValuationEngine {
     return { depletions, totalCostMinorUnits };
   }
 
+  /** Records a draw on the bucket, and returns what it took from tracked transfers, by layer id. */
   private applyAllocation(
     bucket: StockBucket,
     allocation: AllocationResult,
     updateLastDepletedCost: boolean
-  ): void {
+  ): ReadonlyMap<string, ReadonlyMap<TransferCohort, Decimal>> {
     for (const archived of allocation.depletedArchive) {
       bucket.archivedLayers.set(archived.layerId, archived);
     }
@@ -1224,6 +1277,11 @@ export class ValuationEngine {
     if (updateLastDepletedCost && lastDep) {
       bucket.lastDepletedUnitCostMinorUnits = lastDep.unitCostMinorUnits;
     }
+    return new Map(
+      bucket.shared.transferCohorts.size === 0
+        ? []
+        : allocation.depletions.map((dep) => [dep.layerId, drawFromCohorts(bucket, dep)] as const)
+    );
   }
 
   /**
@@ -1240,7 +1298,7 @@ export class ValuationEngine {
     timezone: string,
     recordAudit: AuditRecorder
   ): InflowSettlement {
-    bucket.lastInflowUnitCostMinorUnits = layer.unitCost.minorUnits;
+    bucket.lastInflowUnitCostMinorUnits = layer.fullUnitCostMinorUnits;
     const negative = bucket.negativeBalance;
     if (!negative || layer.isDepleted()) {
       return { layer, varianceMinorUnits: 0 };
@@ -1290,10 +1348,10 @@ export class ValuationEngine {
 
   /** Claims the id of a layer created by a movement; ids are unique per (tenant, SKU) across warehouses. */
   private registerNewLayer(bucket: StockBucket, layer: CostLayer): void {
-    if (bucket.knownLayers.has(layer.layerId)) {
+    if (bucket.shared.knownLayers.has(layer.layerId)) {
       throw this.duplicateLayerId(bucket, layer);
     }
-    bucket.knownLayers.set(layer.layerId, layer);
+    bucket.shared.knownLayers.set(layer.layerId, layer);
   }
 
   /**
@@ -1304,9 +1362,9 @@ export class ValuationEngine {
     if (bucket.book.has(layer.layerId) || bucket.archivedLayers.has(layer.layerId)) {
       throw this.duplicateLayerId(bucket, layer);
     }
-    const known = bucket.knownLayers.get(layer.layerId);
+    const known = bucket.shared.knownLayers.get(layer.layerId);
     if (!known) {
-      bucket.knownLayers.set(layer.layerId, layer);
+      bucket.shared.knownLayers.set(layer.layerId, layer);
       return;
     }
     if (

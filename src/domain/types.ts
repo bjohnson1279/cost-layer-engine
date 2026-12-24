@@ -4,6 +4,9 @@ export type ValuationMethod = 'FIFO' | 'LIFO' | 'FEFO' | 'WEIGHTED_AVERAGE';
 
 export type ReturnRestockStrategy = 'RETURN_TO_LAYER' | 'NEW_LAYER';
 
+/** How a landed cost charge is split across its targets. */
+export type LandedCostBasis = 'VALUE' | 'QUANTITY' | 'WEIGHT';
+
 export type FefoMissingExpiryBehavior = 'LAST' | 'FIRST' | 'REJECT';
 
 export interface MoneyProps {
@@ -44,7 +47,10 @@ export interface CostLayerSnapshot {
   readonly originalQuantity: string;
   readonly remainingQuantity: string;
   readonly baseUnit: string;
+  /** Purchase cost per unit, without landed cost. */
   readonly unitCostMinorUnits: number;
+  /** Freight, duty and other charges per unit, on top of `unitCostMinorUnits`. Omitted when zero. */
+  readonly landedUnitCostMinorUnits?: number;
   readonly remainingValueMinorUnits: number;
   readonly currency: string;
   readonly metadata: CostLayerMetadata;
@@ -178,13 +184,37 @@ export interface TransferMovementEvent extends BaseMovementEvent {
   readonly unit: string;
 }
 
+/** Stock that a landed cost charge applies to. `weight` is required when allocating by WEIGHT. */
+export type LandedCostTarget =
+  /** Everything an earlier RECEIPT brought in, or an earlier TRANSFER moved. */
+  | { readonly eventId: string; readonly weight?: number | string }
+  /** A whole layer, e.g. an opening layer whose receipt is not in `events`. */
+  | { readonly sku: string; readonly layerId: string; readonly weight?: number | string };
+
+/**
+ * Adds a charge such as freight or duty to stock already received or transferred. It may span
+ * SKUs, so it has no `sku` of its own. Units still on hand take their share into inventory;
+ * the share of units already gone is expensed to COGS.
+ */
+export interface LandedCostMovementEvent extends Omit<BaseMovementEvent, 'sku'> {
+  readonly type: 'LANDED_COST';
+  /** Total charge. Negative for a credit or a downward correction. */
+  readonly amountMinorUnits: number;
+  /** Free-text label, e.g. "FREIGHT" or "DUTY". */
+  readonly chargeType?: string;
+  /** Defaults to VALUE (purchase cost). */
+  readonly allocateBy?: LandedCostBasis;
+  readonly targets: readonly LandedCostTarget[];
+}
+
 export type MovementEvent =
   | ReceiptMovementEvent
   | IssueMovementEvent
   | ReturnMovementEvent
   | AdjustmentMovementEvent
   | KitBuildMovementEvent
-  | TransferMovementEvent;
+  | TransferMovementEvent
+  | LandedCostMovementEvent;
 
 export interface LayerDepletionRecord {
   readonly layerId: string;
@@ -213,6 +243,26 @@ export interface TransferValuation {
   readonly transferredValueMinorUnits: number;
 }
 
+export interface LandedCostCapitalization {
+  /** Null for stock not assigned to a warehouse. */
+  readonly warehouseId: string | null;
+  readonly quantity: string;
+  readonly valueMinorUnits: number;
+}
+
+export interface LandedCostValuation {
+  readonly chargeType: string | null;
+  /** The targeted RECEIPT or TRANSFER, or null when the layer was targeted by id. */
+  readonly targetEventId: string | null;
+  readonly layerId: string;
+  /** Value added to covered units still on hand, by the warehouse that holds them now. */
+  readonly capitalized: readonly LandedCostCapitalization[];
+  /** Covered units no longer on hand, and their share of the charge (also in `cogsMinorUnits`). */
+  readonly expensedQuantity: string;
+  readonly expensedMinorUnits: number;
+}
+
+/** One per event, except LANDED_COST, which has one per layer it covers (all with its eventId). */
 export interface ValuationLineItem {
   readonly eventId: string;
   readonly eventType: MovementEvent['type'];
@@ -230,6 +280,7 @@ export interface ValuationLineItem {
   readonly createdLayerId: string | null;
   readonly kitComponents?: readonly KitComponentValuation[];
   readonly transfer?: TransferValuation;
+  readonly landedCost?: LandedCostValuation;
 }
 
 /** One balance per (tenant, SKU, warehouse). */
@@ -288,6 +339,7 @@ export interface SkuValuationDiff {
   readonly endingValueDeltaMinorUnits: number;
 }
 
+/** One per event, except LANDED_COST, which has one per layer it covers. */
 export interface EventValuationDiff {
   readonly eventId: string;
   readonly status: 'ADDED' | 'REMOVED' | 'MODIFIED' | 'UNCHANGED';
