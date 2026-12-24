@@ -834,4 +834,15 @@ describe('Cost Layer Engine MCP Server (in-memory transport)', () => {
     };
     expect(structured.layerDeltas.map((d) => [d.eventId, d.warehouseId, d.quantityDepleted])).toEqual([['x1', 'EAST', '2']]);
   });
+
+  it('simulate_cost_layer_valuation accepts landed cost', async () => {
+    const base = { tenantId: 't-lc', timezone: 'UTC' };
+    const events = [
+      { ...base, eventId: 'r1', type: 'RECEIPT' as const, sku: 'SKU-A', occurredAt: '2026-01-01T00:00:00.000Z', quantity: 4, unit: 'EA', unitCostMinorUnits: 100 },
+      { ...base, eventId: 'f1', type: 'LANDED_COST' as const, occurredAt: '2026-01-02T00:00:00.000Z', amountMinorUnits: 80, chargeType: 'FREIGHT', targets: [{ eventId: 'r1' }] }
+    ];
+    const policy = { policyId: 'p', method: 'FIFO' as const, currency: 'USD', roundingMode: 'HALF_EVEN' as const };
+    const result = await client.callTool({ name: 'simulate_cost_layer_valuation', arguments: { policy, events } });
+    expect(result.structuredContent).toMatchObject({ endingInventoryMinor: 480, cogsMinor: 0 });
+  });
 });

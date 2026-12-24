@@ -96,7 +96,7 @@ export function registerValuationMcpTools(
     {
       title: 'Simulate Cost Layer Valuation',
       description:
-        'Run a deterministic, stateless cost-layer valuation over opening layers and movement events (RECEIPT, ISSUE, RETURN, ADJUSTMENT, KIT_BUILD, TRANSFER), optionally per warehouse.',
+        'Run a deterministic, stateless cost-layer valuation over opening layers and movement events (RECEIPT, ISSUE, RETURN, ADJUSTMENT, KIT_BUILD, TRANSFER, LANDED_COST), optionally per warehouse.',
       inputSchema: CalculateValuationRequestSchema.shape,
       annotations: { ...READ_ONLY_ANNOTATIONS }
     },

@@ -14,14 +14,18 @@ const decimalInputSchema = z.union([
     .regex(/^-?\d+(?:\.\d+)?$/, 'Must be a valid finite decimal number')
 ]);
 
+const hasUnitCostPrecision = (v: number): boolean =>
+  new Decimal(v).decimalPlaces() <= MAX_UNIT_COST_DECIMAL_PLACES;
+const unitCostPrecisionError = {
+  message: `Must have at most ${MAX_UNIT_COST_DECIMAL_PLACES} decimal places`
+};
+
 // Unit costs may be fractional minor units (e.g. 0.3 cents), up to 6 decimal places.
 const unitCostSchema = z
   .number()
   .finite()
   .nonnegative()
-  .refine((v) => new Decimal(v).decimalPlaces() <= MAX_UNIT_COST_DECIMAL_PLACES, {
-    message: `Must have at most ${MAX_UNIT_COST_DECIMAL_PLACES} decimal places`
-  });
+  .refine(hasUnitCostPrecision, unitCostPrecisionError);
 
 const currencySchema = z
   .string()
@@ -34,6 +38,8 @@ export const ValuationMethodSchema = z.enum(['FIFO', 'LIFO', 'FEFO', 'WEIGHTED_A
 export const RoundingModeSchema = z.enum(['HALF_EVEN', 'HALF_UP']);
 
 export const ReturnRestockStrategySchema = z.enum(['RETURN_TO_LAYER', 'NEW_LAYER']);
+
+export const LandedCostBasisSchema = z.enum(['VALUE', 'QUANTITY', 'WEIGHT']);
 
 export const FefoMissingExpiryBehaviorSchema = z.enum(['LAST', 'FIRST', 'REJECT']);
 
@@ -74,6 +80,7 @@ export const CostLayerSnapshotSchema = z.object({
   remainingQuantity: z.string().min(1),
   baseUnit: z.string().trim().min(1),
   unitCostMinorUnits: unitCostSchema,
+  landedUnitCostMinorUnits: z.number().finite().refine(hasUnitCostPrecision, unitCostPrecisionError).optional(),
   remainingValueMinorUnits: z.number().int().nonnegative(),
   currency: currencySchema,
   metadata: CostLayerMetadataSchema.default({})
@@ -159,13 +166,40 @@ export const TransferMovementEventSchema = BaseMovementEventSchema.extend({
   unit: z.string().trim().min(1)
 }).strict();
 
+// Strict, so a target that mixes eventId with sku/layerId is an error rather than half ignored.
+export const LandedCostTargetSchema = z.union([
+  z.object({ eventId: z.string().trim().min(1), weight: decimalInputSchema.optional() }).strict(),
+  z
+    .object({
+      sku: z.string().trim().min(1),
+      layerId: z.string().trim().min(1),
+      weight: decimalInputSchema.optional()
+    })
+    .strict()
+]);
+
+// Strict, so a stray sku or warehouseId (instead of targets) is an error rather than ignored.
+export const LandedCostMovementEventSchema = BaseMovementEventSchema.omit({ sku: true })
+  .extend({
+    type: z.literal('LANDED_COST'),
+    amountMinorUnits: z
+      .number()
+      .int()
+      .refine((v) => v !== 0, { message: 'Must not be zero' }),
+    chargeType: z.string().trim().min(1).optional(),
+    allocateBy: LandedCostBasisSchema.optional(),
+    targets: z.array(LandedCostTargetSchema).min(1)
+  })
+  .strict();
+
 export const MovementEventSchema = z.discriminatedUnion('type', [
   ReceiptMovementEventSchema,
   IssueMovementEventSchema,
   ReturnMovementEventSchema,
   AdjustmentMovementEventSchema,
   KitBuildMovementEventSchema,
-  TransferMovementEventSchema
+  TransferMovementEventSchema,
+  LandedCostMovementEventSchema
 ]);
 
 export const CalculateValuationRequestSchema = z.object({

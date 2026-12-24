@@ -7,7 +7,7 @@ A pure, deterministic, stateless TypeScript/Node.js cost-layer inventory valuati
 - **Zero infrastructure coupling in `src/domain/`**: No DB, ORM, HTTP, or filesystem imports.
 - **Data-driven valuation policies**: `FIFO`, `LIFO`, `FEFO` (expiry-aware), and `WEIGHTED_AVERAGE` dispatched via `POLICY_REGISTRY`.
 - **Safe monetary arithmetic**: Integer minor units (`minorUnits`) with `decimal.js` (`HALF_EVEN` / `HALF_UP`) and zero penny drift on full depletion.
-- **Full movement lifecycle**: `RECEIPT`, `ISSUE`, `RETURN` (`RETURN_TO_LAYER` vs `NEW_LAYER`), `ADJUSTMENT`, `KIT_BUILD` (component roll-up + assembly overhead), and `TRANSFER` between warehouses.
+- **Full movement lifecycle**: `RECEIPT`, `ISSUE`, `RETURN` (`RETURN_TO_LAYER` vs `NEW_LAYER`), `ADJUSTMENT`, `KIT_BUILD` (component roll-up + assembly overhead), `TRANSFER` between warehouses, and `LANDED_COST` (freight, duty, and other charges).
 - **Warehouses**: Optional `warehouseId` on movements and layers; each warehouse keeps its own layers, average cost, and ending balance.
 - **UoM normalization**: Exact decimal conversion factors per SKU.
 - **Multi-tenant SKU isolation**: Strict `(tenantId, sku, warehouseId)` partitioning.
@@ -82,6 +82,30 @@ Add `warehouseId` to any movement or opening layer to track stock per warehouse,
 ```
 
 `endingBalances` then has one entry per `(tenantId, sku, warehouseId)`. Without `warehouseId`, inputs and results are the same as before. See section 8 of [ACCOUNTING_NOTES.md](./ACCOUNTING_NOTES.md).
+
+### Landed cost
+
+Use `LANDED_COST` to add freight, duty, or other charges to stock that was already received or transferred. One charge can cover several receipts, transfers, and SKUs:
+
+```ts
+{
+  eventId: 'freight-1',
+  type: 'LANDED_COST',
+  tenantId: 'tenant-1',
+  occurredAt: '2026-01-05T10:00:00.000Z',
+  timezone: 'America/Denver',
+  amountMinorUnits: 12500,
+  chargeType: 'FREIGHT',
+  allocateBy: 'VALUE', // or 'QUANTITY', or 'WEIGHT' with a weight on each target
+  targets: [
+    { eventId: 'rcpt-1' }, // a RECEIPT
+    { eventId: 'xfer-1' }, // a TRANSFER: only the units it moved
+    { sku: 'WIDGET-2', layerId: 'RCPT-rcpt-9' } // a layer, e.g. from openingLayers
+  ]
+}
+```
+
+Units still on hand take their share into inventory. The share of units already sold goes to COGS. See section 9 of [ACCOUNTING_NOTES.md](./ACCOUNTING_NOTES.md).
 
 ## HTTP API (`/api/v1`)
 

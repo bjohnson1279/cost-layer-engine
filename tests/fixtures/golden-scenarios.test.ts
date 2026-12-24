@@ -4,6 +4,7 @@ import {
   diffValuations,
   listValuationPolicies,
   DomainInvariantError,
+  type ReceiptMovementEvent,
   type ValuationInput
 } from '../../src/index.js';
 
@@ -146,7 +147,7 @@ describe('Golden Fixtures & Boundary Scenarios', () => {
       ...baseline,
       events: [
         {
-          ...baseline.events[0]!,
+          ...(baseline.events[0] as ReceiptMovementEvent),
           type: 'RECEIPT',
           quantity: 10,
           unit: 'EA',

@@ -21,3 +21,11 @@ export function normalizeWarehouseId(
 export function warehouseField(warehouseId: string | null): { readonly warehouseId?: string } {
   return warehouseId === null ? {} : { warehouseId };
 }
+
+/** Orders warehouse ids, with unassigned stock first. */
+export function compareWarehouseIds(a: string | null, b: string | null): number {
+  if (a === b) return 0;
+  if (a === null) return -1;
+  if (b === null) return 1;
+  return a.localeCompare(b);
+}

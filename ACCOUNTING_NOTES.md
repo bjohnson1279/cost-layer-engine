@@ -35,6 +35,7 @@ All allocation policies are dispatched through a data-driven `POLICY_REGISTRY` r
 | `ADJUSTMENT` | `totalAdjustmentsMinorUnits` | Net: positive adjustments add value, negative adjustments (shrink) subtract it. Shrink is **not** included in `totalCogsMinorUnits`. On the line item, removed value still appears in `cogsMinorUnits`. |
 | `KIT_BUILD` | `totalReceiptsMinorUnits` | **Assembly overhead only.** Component cost moves from the component SKUs into the kit layer and is not new value. The line item's `receiptValueMinorUnits` still shows the full rolled-up kit value. |
 | `TRANSFER` | none | Value moves between warehouses. The line item's `transfer.transferredValueMinorUnits` shows how much. |
+| `LANDED_COST` | `totalReceiptsMinorUnits` and `totalCogsMinorUnits` | The full charge counts as receipts. The share of units already gone also counts as COGS. See section 9. |
 | Negative-balance settlement variance | `totalCogsMinorUnits` (or `totalAdjustmentsMinorUnits` when the settling movement is an `ADJUSTMENT`) | See section 6. |
 
 `totals` has no opening-value field; compute it from the `openingLayers` you supplied (sum of `remainingValueMinorUnits`).
@@ -83,4 +84,18 @@ Each SKU's active layers are kept in the policy's draw order with running quanti
 - **Split layers.** One `layerId` can be active in several warehouses after a transfer, and parts that meet again are merged. `originalQuantity` stays the size of the original layer. Opening layers may repeat an id across warehouses only if the received date, unit cost, lot, serial, and expiry match (`LAYER_ORIGIN_CONFLICT`).
 - **Returns** go to the return's `warehouseId`. `RETURN_TO_LAYER` can restore a layer in a warehouse that never held it. `NEW_LAYER` without a unit cost uses that warehouse's own last depleted cost.
 - **In transit.** A transfer is immediate. To show stock on the road, transfer it to a warehouse such as `IN-TRANSIT` when it ships and on to the destination when it arrives.
-- Freight and other transfer charges are not added to the cost of the stock.
+- Freight and other transfer charges are added with a separate `LANDED_COST` movement that targets the transfer (section 9).
+
+## 9. Landed Cost
+
+A `LANDED_COST` movement adds a charge such as freight, duty, or insurance to stock that was already received or transferred.
+
+- **Targets.** `{ eventId }` names an earlier `RECEIPT` or `TRANSFER` in the same run. `{ sku, layerId }` names a whole layer, which is how to reach an opening layer when an invoice arrives in a later period. A target must already exist when the charge is processed; events with the same timestamp are processed in input order. Otherwise the charge is rejected with `LANDED_COST_TARGET_NOT_FOUND`. A layer that sold out in an earlier period is not in `openingLayers`, so it cannot be targeted.
+- **Splitting across targets.** By purchase value (`VALUE`, the default), by base quantity (`QUANTITY`, only when all targets share a base unit), or by a `weight` given on each target (`WEIGHT`; any measure works, such as kilograms or volume). Cents are split exactly. Within one transfer, every unit carries the same charge.
+- **On hand or gone.** Units still on hand take their share into inventory, in whichever warehouse holds them now. The share of units that were sold, scrapped, or used in a kit before the charge goes to COGS. It is not pushed into kits already built; target the kit's own layer for that.
+- **Transfers.** Only the units the transfer moved are charged, and they are followed through later transfers, so freight can target the first leg of a move through an `IN-TRANSIT` warehouse. Units of one layer are interchangeable: if a warehouse holds more of the layer than the transfer brought, sales are taken from each part in proportion. Units returned to the layer are not counted back into the transfer.
+- **Unit costs.** A layer's `unitCostMinorUnits` stays the purchase cost, and `landedUnitCostMinorUnits` holds the landed cost per unit (omitted when zero). Depletions and `RETURN_TO_LAYER` use the sum of both. Pass both fields back when ending layers open the next period. Parts of one layer in different warehouses may have different landed costs; when they meet again, the landed cost is averaged by quantity.
+- **Weighted average.** The on-hand share goes into the warehouse's pool and raises its average. On hand or gone is still decided by the layer's own remaining quantity (oldest drawn first).
+- **Credits.** A negative `amountMinorUnits` is a credit or a downward correction and follows the same split. It is rejected with `LANDED_COST_CREDIT_EXCEEDS_VALUE` if it would take stock on hand below zero.
+- **Earlier costs stay as booked.** A charge does not reprice earlier movements, nor the last known cost used to price returns without a target layer, positive adjustments without a unit cost, or negative inventory.
+- **Line items.** A charge has one line item per layer it covers, all with the same `eventId`. `receiptValueMinorUnits` is the amount allocated, `cogsMinorUnits` is the part expensed, and `landedCost` shows where the rest went.
