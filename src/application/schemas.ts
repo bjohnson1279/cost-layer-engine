@@ -81,6 +81,7 @@ export const CostLayerSnapshotSchema = z.object({
   baseUnit: z.string().trim().min(1),
   unitCostMinorUnits: unitCostSchema,
   landedUnitCostMinorUnits: z.number().finite().refine(hasUnitCostPrecision, unitCostPrecisionError).optional(),
+  writeDownUnitCostMinorUnits: unitCostSchema.optional(),
   remainingValueMinorUnits: z.number().int().nonnegative(),
   currency: currencySchema,
   metadata: CostLayerMetadataSchema.default({})
@@ -192,6 +193,14 @@ export const LandedCostMovementEventSchema = BaseMovementEventSchema.omit({ sku:
   })
   .strict();
 
+// Strict, so a stray quantity (all stock on hand is tested) is an error rather than ignored.
+export const WriteDownMovementEventSchema = WarehouseMovementEventSchema.extend({
+  type: z.literal('WRITE_DOWN'),
+  netRealizableUnitValueMinorUnits: unitCostSchema,
+  layerId: z.string().trim().min(1).optional(),
+  reason: z.string().trim().min(1).optional()
+}).strict();
+
 export const MovementEventSchema = z.discriminatedUnion('type', [
   ReceiptMovementEventSchema,
   IssueMovementEventSchema,
@@ -199,7 +208,8 @@ export const MovementEventSchema = z.discriminatedUnion('type', [
   AdjustmentMovementEventSchema,
   KitBuildMovementEventSchema,
   TransferMovementEventSchema,
-  LandedCostMovementEventSchema
+  LandedCostMovementEventSchema,
+  WriteDownMovementEventSchema
 ]);
 
 export const CalculateValuationRequestSchema = z.object({

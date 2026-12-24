@@ -1,6 +1,8 @@
 import { Decimal } from 'decimal.js';
 import { DomainInvariantError, InsufficientStockError } from '../errors.js';
+import type { LayerWriteDown } from '../types.js';
 import type { CostLayer } from '../value-objects/CostLayer.js';
+import { Money } from '../value-objects/Money.js';
 import { Quantity } from '../value-objects/Quantity.js';
 import type { ValuationPolicyConfig } from '../value-objects/ValuationPolicyConfig.js';
 import {
@@ -18,6 +20,16 @@ export type LayerAllocateFn = (
   policy: ValuationPolicyConfig,
   context: AllocationContext
 ) => AllocationResult;
+
+export interface WriteDownResult {
+  /** Units tested. */
+  readonly quantity: Decimal;
+  /** Their value before the write-down. */
+  readonly carryingValueMinorUnits: number;
+  readonly writeDownMinorUnits: number;
+  /** The layers that lost value. */
+  readonly layers: readonly LayerWriteDown[];
+}
 
 /**
  * The active cost layers of one (tenant, SKU, warehouse), kept in the policy's draw order with running
@@ -85,17 +97,20 @@ export class LayerBook {
       quantity,
       held.remainingValueMinorUnits + arriving.remainingValueMinorUnits
     );
-    // Freight on a transfer lands on one part only, so the parts can differ in landed cost.
-    this.layers[index] =
-      held.landedUnitCostMinorUnits === arriving.landedUnitCostMinorUnits || quantity.isZero()
-        ? merged
-        : merged.withLandedUnitCost(
-            held.remainingQuantity.baseValue
-              .mul(held.landedUnitCostMinorUnits)
-              .plus(arriving.remainingQuantity.baseValue.mul(arriving.landedUnitCostMinorUnits))
-              .div(quantity.baseValue),
-            this.policy.roundingMode
-          );
+    // Freight on a transfer, or a write-down in one warehouse, lands on one part only, so the
+    // parts can differ in landed cost and write-down.
+    const average = (a: number, b: number): Decimal.Value =>
+      a === b || quantity.isZero()
+        ? a
+        : held.remainingQuantity.baseValue
+            .mul(a)
+            .plus(arriving.remainingQuantity.baseValue.mul(b))
+            .div(quantity.baseValue);
+    this.layers[index] = merged.withUnitCostChanges(
+      average(held.landedUnitCostMinorUnits, arriving.landedUnitCostMinorUnits),
+      average(held.writeDownUnitCostMinorUnits, arriving.writeDownUnitCostMinorUnits),
+      this.policy.roundingMode
+    );
     this.totalQuantity = this.totalQuantity.plus(arriving.remainingQuantity.baseValue);
     this.totalValue += arriving.remainingValueMinorUnits;
   }
@@ -118,6 +133,60 @@ export class LayerBook {
       this.policy.roundingMode
     );
     this.totalValue += valueMinorUnits;
+  }
+
+  /**
+   * Lowers stock carried above `unitValueMinorUnits` to that value: all of it, or one active
+   * layer. Discrete layers are tested one by one; under weighted average the pool is tested.
+   */
+  public writeDown(unitValueMinorUnits: number, layerId?: string): WriteDownResult {
+    const valueOf = (quantity: Decimal): number =>
+      Money.roundDecimalToMinorUnits(quantity.mul(unitValueMinorUnits), this.policy.roundingMode);
+    const tested = this.layers.flatMap((layer, index) =>
+      layerId === undefined || layer.layerId === layerId ? [{ layer, index, quantity: layer.remainingQuantity.baseValue }] : []
+    );
+    const quantity = layerId === undefined ? this.totalQuantity : (tested[0]?.quantity ?? new Decimal(0));
+
+    let carryingValueMinorUnits: number;
+    let losses: number[];
+    if (this.pooled) {
+      // Every unit carries the average, whichever layer it is in.
+      const pooledValue = (units: Decimal): Decimal =>
+        units.isZero() ? units : units.mul(this.totalValue).div(this.totalQuantity);
+      carryingValueMinorUnits = Money.roundDecimalToMinorUnits(pooledValue(quantity), this.policy.roundingMode);
+      let excess = carryingValueMinorUnits - valueOf(quantity);
+      if (layerId !== undefined && tested[0]) {
+        // The rest of the pool keeps the average above a layer's own value. Going by the layer's
+        // own unit cost as well keeps a repeated write-down from being taken twice.
+        const ownExcess = new Decimal(tested[0].layer.fullUnitCostMinorUnits).minus(unitValueMinorUnits);
+        excess = Math.min(excess, Money.roundDecimalToMinorUnits(ownExcess.mul(quantity), this.policy.roundingMode));
+      }
+      losses = excess > 0 ? distributeMinorUnits(excess, tested.map((t) => t.quantity)) : [];
+    } else {
+      carryingValueMinorUnits = tested.reduce((sum, t) => sum + t.layer.remainingValueMinorUnits, 0);
+      losses = tested.map((t) => Math.max(0, t.layer.remainingValueMinorUnits - valueOf(t.quantity)));
+    }
+
+    const writeDownMinorUnits = losses.reduce((sum, l) => sum + l, 0);
+    if (writeDownMinorUnits > 0) {
+      tested.forEach(({ layer, index }, i) => {
+        if (!this.pooled && losses[i] === 0) return;
+        // Under weighted average the value belongs to the pool, not to the layer.
+        this.layers[index] = layer.withWriteDown(this.pooled ? 0 : losses[i]!, unitValueMinorUnits);
+      });
+      this.totalValue -= writeDownMinorUnits;
+    }
+
+    return {
+      quantity,
+      carryingValueMinorUnits,
+      writeDownMinorUnits,
+      layers: tested.flatMap((t, i) =>
+        (losses[i] ?? 0) > 0
+          ? [{ layerId: t.layer.layerId, quantity: t.quantity.toFixed(), writeDownMinorUnits: losses[i]! }]
+          : []
+      )
+    };
   }
 
   /** Finds the active part of a layer by its draw-order key. */

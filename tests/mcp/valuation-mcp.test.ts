@@ -845,4 +845,23 @@ describe('Cost Layer Engine MCP Server (in-memory transport)', () => {
     const result = await client.callTool({ name: 'simulate_cost_layer_valuation', arguments: { policy, events } });
     expect(result.structuredContent).toMatchObject({ endingInventoryMinor: 480, cogsMinor: 0 });
   });
+
+  it('reports write-downs in simulations and diffs', async () => {
+    const base = { tenantId: 't-wd', sku: 'SKU-A', timezone: 'UTC' };
+    const events = (value: number) => [
+      { ...base, eventId: 'r1', type: 'RECEIPT' as const, occurredAt: '2026-01-01T00:00:00.000Z', quantity: 4, unit: 'EA', unitCostMinorUnits: 100 },
+      { ...base, eventId: 'w1', type: 'WRITE_DOWN' as const, occurredAt: '2026-01-02T00:00:00.000Z', netRealizableUnitValueMinorUnits: value }
+    ];
+    const policy = { policyId: 'p', method: 'FIFO' as const, currency: 'USD', roundingMode: 'HALF_EVEN' as const };
+    const result = await client.callTool({ name: 'simulate_cost_layer_valuation', arguments: { policy, events: events(60) } });
+    expect(result.structuredContent).toMatchObject({ endingInventoryMinor: 240, cogsMinor: 0, writeDownsMinor: 160 });
+    expect((result.content as Array<{ text: string }>)[0]!.text).toContain('WriteDowns=160 minor units');
+
+    const diff = await client.callTool({
+      name: 'diff_valuation_scenarios',
+      arguments: { baseline: { policy, events: events(60) }, revised: { policy, events: events(50) } }
+    });
+    expect(diff.structuredContent).toMatchObject({ writeDownDeltaMinor: 40, endingInventoryDeltaMinor: -40 });
+    expect((diff.content as Array<{ text: string }>)[0]!.text).toContain('WriteDownDelta=40 minor units');
+  });
 });

@@ -51,6 +51,8 @@ export interface CostLayerSnapshot {
   readonly unitCostMinorUnits: number;
   /** Freight, duty and other charges per unit, on top of `unitCostMinorUnits`. Omitted when zero. */
   readonly landedUnitCostMinorUnits?: number;
+  /** Cost per unit already written off by WRITE_DOWN movements. Omitted when zero. */
+  readonly writeDownUnitCostMinorUnits?: number;
   readonly remainingValueMinorUnits: number;
   readonly currency: string;
   readonly metadata: CostLayerMetadata;
@@ -207,6 +209,20 @@ export interface LandedCostMovementEvent extends Omit<BaseMovementEvent, 'sku'> 
   readonly targets: readonly LandedCostTarget[];
 }
 
+/**
+ * Lowers stock on hand in one warehouse to its net realizable value (selling price less the
+ * cost to complete and sell). Stock already carried at or below that value is left alone, so
+ * a write-down never raises a cost and can be repeated safely.
+ */
+export interface WriteDownMovementEvent extends WarehouseMovementEvent {
+  readonly type: 'WRITE_DOWN';
+  /** Net realizable value of one base unit. May be fractional, like a unit cost. */
+  readonly netRealizableUnitValueMinorUnits: number;
+  /** Limits the write-down to one layer, e.g. a damaged lot. */
+  readonly layerId?: string;
+  readonly reason?: string;
+}
+
 export type MovementEvent =
   | ReceiptMovementEvent
   | IssueMovementEvent
@@ -214,7 +230,8 @@ export type MovementEvent =
   | AdjustmentMovementEvent
   | KitBuildMovementEvent
   | TransferMovementEvent
-  | LandedCostMovementEvent;
+  | LandedCostMovementEvent
+  | WriteDownMovementEvent;
 
 export interface LayerDepletionRecord {
   readonly layerId: string;
@@ -262,6 +279,23 @@ export interface LandedCostValuation {
   readonly expensedMinorUnits: number;
 }
 
+export interface LayerWriteDown {
+  readonly layerId: string;
+  readonly quantity: string;
+  readonly writeDownMinorUnits: number;
+}
+
+export interface WriteDownValuation {
+  readonly reason: string | null;
+  readonly netRealizableUnitValueMinorUnits: number;
+  /** Value of the stock tested, before the write-down. */
+  readonly carryingValueMinorUnits: number;
+  /** Value removed from inventory. Not COGS; zero when no write-down was needed. */
+  readonly writeDownMinorUnits: number;
+  /** The layers that lost value. Under WEIGHTED_AVERAGE a pool loss is spread by quantity. */
+  readonly layers: readonly LayerWriteDown[];
+}
+
 /** One per event, except LANDED_COST, which has one per layer it covers (all with its eventId). */
 export interface ValuationLineItem {
   readonly eventId: string;
@@ -281,6 +315,7 @@ export interface ValuationLineItem {
   readonly kitComponents?: readonly KitComponentValuation[];
   readonly transfer?: TransferValuation;
   readonly landedCost?: LandedCostValuation;
+  readonly writeDown?: WriteDownValuation;
 }
 
 /** One balance per (tenant, SKU, warehouse). */
@@ -302,6 +337,8 @@ export interface ValuationTotals {
   readonly totalCogsMinorUnits: number;
   readonly totalReturnsMinorUnits: number;
   readonly totalAdjustmentsMinorUnits: number;
+  /** Losses from WRITE_DOWN movements, not included in COGS. Omitted when there are none. */
+  readonly totalWriteDownsMinorUnits?: number;
   readonly totalEndingValueMinorUnits: number;
   readonly currency: string;
 }
@@ -331,6 +368,8 @@ export interface SkuValuationDiff {
   readonly baselineCogsMinorUnits: number;
   readonly revisedCogsMinorUnits: number;
   readonly cogsDeltaMinorUnits: number;
+  /** Omitted when neither side has a write-down for this SKU. */
+  readonly writeDownDeltaMinorUnits?: number;
   readonly baselineEndingQuantity: string;
   readonly revisedEndingQuantity: string;
   readonly endingQuantityDelta: string;
@@ -360,6 +399,8 @@ export interface ValuationDiffResult {
   readonly revisedMethod: ValuationMethod;
   readonly currency: string;
   readonly cogsDeltaMinorUnits: number;
+  /** Omitted when neither side has write-downs. */
+  readonly writeDownDeltaMinorUnits?: number;
   readonly endingValueDeltaMinorUnits: number;
   readonly skuDiffs: readonly SkuValuationDiff[];
   readonly eventDiffs: readonly EventValuationDiff[];

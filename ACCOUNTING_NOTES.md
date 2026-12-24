@@ -23,7 +23,7 @@ All allocation policies are dispatched through a data-driven `POLICY_REGISTRY` r
   - `HALF_EVEN` (banker's rounding — reduces cumulative rounding bias).
   - `HALF_UP` (commercial half-up rounding).
 - **Zero Penny Drift on Full Depletion:** Each `CostLayer` tracks both `unitCostMinorUnits` and exact `remainingValueMinorUnits`. When a layer (or weighted-average pool) is fully depleted, the engine consumes the exact `remainingValueMinorUnits`, ensuring:
-  $$\text{Opening Value} + \text{Receipts} + \text{Returns} + \text{Net Adjustments} = \text{COGS} + \text{Ending Inventory Value}$$
+  $$\text{Opening Value} + \text{Receipts} + \text{Returns} + \text{Net Adjustments} = \text{COGS} + \text{Write-Downs} + \text{Ending Inventory Value}$$
 
 ### How each movement feeds the totals
 
@@ -36,6 +36,7 @@ All allocation policies are dispatched through a data-driven `POLICY_REGISTRY` r
 | `KIT_BUILD` | `totalReceiptsMinorUnits` | **Assembly overhead only.** Component cost moves from the component SKUs into the kit layer and is not new value. The line item's `receiptValueMinorUnits` still shows the full rolled-up kit value. |
 | `TRANSFER` | none | Value moves between warehouses. The line item's `transfer.transferredValueMinorUnits` shows how much. |
 | `LANDED_COST` | `totalReceiptsMinorUnits` and `totalCogsMinorUnits` | The full charge counts as receipts. The share of units already gone also counts as COGS. See section 9. |
+| `WRITE_DOWN` | `totalWriteDownsMinorUnits` | Value removed, **not** included in `totalCogsMinorUnits`. The field is omitted when nothing was written down. See section 10. |
 | Negative-balance settlement variance | `totalCogsMinorUnits` (or `totalAdjustmentsMinorUnits` when the settling movement is an `ADJUSTMENT`) | See section 6. |
 
 `totals` has no opening-value field; compute it from the `openingLayers` you supplied (sum of `remainingValueMinorUnits`).
@@ -99,3 +100,16 @@ A `LANDED_COST` movement adds a charge such as freight, duty, or insurance to st
 - **Credits.** A negative `amountMinorUnits` is a credit or a downward correction and follows the same split. It is rejected with `LANDED_COST_CREDIT_EXCEEDS_VALUE` if it would take stock on hand below zero.
 - **Earlier costs stay as booked.** A charge does not reprice earlier movements, nor the last known cost used to price returns without a target layer, positive adjustments without a unit cost, or negative inventory.
 - **Line items.** A charge has one line item per layer it covers, all with the same `eventId`. `receiptValueMinorUnits` is the amount allocated, `cogsMinorUnits` is the part expensed, and `landedCost` shows where the rest went.
+
+## 10. Write-Downs (Lower of Cost and Net Realizable Value)
+
+A `WRITE_DOWN` movement gives the net realizable value (NRV) of one base unit of a SKU: selling price less the cost to complete and sell. Stock carried above that value is lowered to it. The engine does not estimate the NRV.
+
+- **What is tested.** All stock of the SKU on hand in the movement's `warehouseId` (unassigned stock when omitted), or one layer when `layerId` is given, such as a damaged lot. Each warehouse needs its own movement.
+- **FIFO, LIFO, FEFO: layer by layer.** A layer below the NRV does not offset one above it. With 5 units at 120 and 5 at 80, an NRV of 100 gives a write-down of 100, even though the average cost is 100. Policies that test an item's total cost instead would book nothing here.
+- **Weighted average: the pool.** The average cost is tested, so the example above gives no write-down. With `layerId`, the loss is measured from the lower of the average and that layer's own unit cost, and it comes out of the pool, which lowers the average of every unit in that warehouse.
+- **Never a write-up.** Stock at or below the NRV is left alone, so a repeated write-down has no further effect, and a later higher NRV does not restore value. This follows US GAAP (ASC 330), where the written-down amount is the new cost basis. **IFRS (IAS 2) requires reversals when NRV recovers; they are not implemented.** Under US GAAP, LIFO inventory is measured at the lower of cost or *market*, which has its own ceiling and floor; pass that market value if it applies.
+- **Reporting.** The loss is in the line item's `writeDown.writeDownMinorUnits` and in `totals.totalWriteDownsMinorUnits`, separate from COGS. Add it to COGS if you present it there.
+- **Unit costs.** `unitCostMinorUnits` and `landedUnitCostMinorUnits` stay as they were, and the layer gains `writeDownUnitCostMinorUnits` (omitted when zero). The unit cost used by depletions, transfers, kits, and `RETURN_TO_LAYER` is purchase cost plus landed cost less the write-down. Pass the field back when ending layers open the next period.
+- **Only stock on hand.** Units already sold are not affected. Units returned to a warehouse that no longer holds, or never held, the written-down stock can come back at a higher cost, as can returns, adjustments, and negative inventory priced from the last known cost. Landed cost added later also raises the cost again. Book write-downs last in a period to catch these.
+- **Nothing on hand.** If the stock has sold out or is negative, the movement records zero. A SKU and warehouse that never held stock in the run is rejected with `WRITE_DOWN_STOCK_NOT_FOUND`, and a `layerId` that is not on hand there with `WRITE_DOWN_LAYER_NOT_ON_HAND`.
