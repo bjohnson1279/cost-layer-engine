@@ -7,6 +7,7 @@ import type {
   RoundingMode
 } from '../types.js';
 import { assertValidIanaTimezone, assertValidUtcTimestamp } from '../utils/timestamp.js';
+import { normalizeWarehouseId, warehouseField } from '../utils/warehouse.js';
 import { Money } from './Money.js';
 import { UnitCost, assertValidUnitCost } from './UnitCost.js';
 import { Quantity } from './Quantity.js';
@@ -20,6 +21,8 @@ export class CostLayer {
   public readonly layerId: string;
   public readonly tenantId: string;
   public readonly sku: string;
+  /** Null when the stock is not assigned to a warehouse. */
+  public readonly warehouseId: string | null;
   public readonly receivedAt: string;
   public readonly timezone: string;
   public readonly originalQuantity: Quantity;
@@ -38,11 +41,13 @@ export class CostLayer {
     remainingQuantity: Quantity,
     unitCost: UnitCost,
     remainingValue: Money,
-    metadata: CostLayerMetadata
+    metadata: CostLayerMetadata,
+    warehouseId: string | null
   ) {
     this.layerId = layerId;
     this.tenantId = tenantId;
     this.sku = sku;
+    this.warehouseId = warehouseId;
     this.receivedAt = receivedAt;
     this.timezone = timezone;
     this.originalQuantity = originalQuantity;
@@ -112,7 +117,8 @@ export class CostLayer {
         serialNumber: snapshot.metadata?.serialNumber ?? null,
         receiptReference: snapshot.metadata?.receiptReference ?? null,
         expiresAt
-      }
+      },
+      normalizeWarehouseId(snapshot.warehouseId)
     );
   }
 
@@ -180,7 +186,8 @@ export class CostLayer {
       nextRemainingQty,
       this.unitCost,
       nextRemainingValue,
-      this.metadata
+      this.metadata,
+      this.warehouseId
     );
 
     const depletion: LayerDepletionRecord = {
@@ -238,7 +245,8 @@ export class CostLayer {
       nextRemainingQty,
       this.unitCost,
       nextRemainingValue,
-      this.metadata
+      this.metadata,
+      this.warehouseId
     );
 
     return { restoredLayer, restoredValueMinorUnits: addedMinorUnits };
@@ -272,7 +280,32 @@ export class CostLayer {
       this.remainingQuantity,
       this.unitCost,
       nextRemainingValue,
-      this.metadata
+      this.metadata,
+      this.warehouseId
+    );
+  }
+
+  /**
+   * The same layer as held by another warehouse: identity, received date, unit cost, lot and
+   * expiry are unchanged, and only the balance held there differs.
+   */
+  public heldAt(
+    warehouseId: string | null,
+    remainingQuantity: Quantity,
+    remainingValueMinorUnits: number
+  ): CostLayer {
+    return new CostLayer(
+      this.layerId,
+      this.tenantId,
+      this.sku,
+      this.receivedAt,
+      this.timezone,
+      remainingQuantity.gt(this.originalQuantity) ? remainingQuantity : this.originalQuantity,
+      remainingQuantity,
+      this.unitCost,
+      Money.fromMinorUnits(remainingValueMinorUnits, this.currency),
+      this.metadata,
+      warehouseId
     );
   }
 
@@ -281,6 +314,7 @@ export class CostLayer {
       layerId: this.layerId,
       tenantId: this.tenantId,
       sku: this.sku,
+      ...warehouseField(this.warehouseId),
       receivedAt: this.receivedAt,
       timezone: this.timezone,
       originalQuantity: this.originalQuantity.baseValueString,

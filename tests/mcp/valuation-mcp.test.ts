@@ -820,4 +820,18 @@ describe('Cost Layer Engine MCP Server (in-memory transport)', () => {
       expect(s1.correlationId).toBe(s2.correlationId);
     });
   });
+
+  it('simulate_cost_layer_valuation reports transfer deltas against the source warehouse', async () => {
+    const base = { tenantId: 't-wh', sku: 'SKU-A', timezone: 'UTC', unit: 'EA' };
+    const events = [
+      { ...base, eventId: 'r1', type: 'RECEIPT' as const, occurredAt: '2026-01-01T00:00:00.000Z', warehouseId: 'EAST', quantity: 5, unitCostMinorUnits: 100 },
+      { ...base, eventId: 'x1', type: 'TRANSFER' as const, occurredAt: '2026-01-02T00:00:00.000Z', fromWarehouseId: 'EAST', toWarehouseId: 'WEST', quantity: 2 }
+    ];
+    const policy = { policyId: 'p', method: 'FIFO' as const, currency: 'USD', roundingMode: 'HALF_EVEN' as const };
+    const result = await client.callTool({ name: 'simulate_cost_layer_valuation', arguments: { policy, events } });
+    const structured = result.structuredContent as {
+      layerDeltas: Array<{ eventId: string; warehouseId?: string; quantityDepleted: string }>;
+    };
+    expect(structured.layerDeltas.map((d) => [d.eventId, d.warehouseId, d.quantityDepleted])).toEqual([['x1', 'EAST', '2']]);
+  });
 });

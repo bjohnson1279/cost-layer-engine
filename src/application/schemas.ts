@@ -61,10 +61,13 @@ export const CostLayerMetadataSchema = z.object({
   expiresAt: utcTimestampSchema.nullable().optional()
 });
 
+const warehouseIdSchema = z.string().trim().min(1);
+
 export const CostLayerSnapshotSchema = z.object({
   layerId: z.string().trim().min(1),
   tenantId: z.string().trim().min(1),
   sku: z.string().trim().min(1),
+  warehouseId: warehouseIdSchema.optional(),
   receivedAt: utcTimestampSchema,
   timezone: z.string().trim().min(1),
   originalQuantity: z.string().min(1),
@@ -85,7 +88,11 @@ const BaseMovementEventSchema = z.object({
   referenceId: z.string().optional()
 });
 
-export const ReceiptMovementEventSchema = BaseMovementEventSchema.extend({
+const WarehouseMovementEventSchema = BaseMovementEventSchema.extend({
+  warehouseId: warehouseIdSchema.optional()
+});
+
+export const ReceiptMovementEventSchema = WarehouseMovementEventSchema.extend({
   type: z.literal('RECEIPT'),
   quantity: decimalInputSchema,
   unit: z.string().trim().min(1),
@@ -97,13 +104,13 @@ export const ReceiptMovementEventSchema = BaseMovementEventSchema.extend({
   expiresAt: utcTimestampSchema.nullable().optional()
 });
 
-export const IssueMovementEventSchema = BaseMovementEventSchema.extend({
+export const IssueMovementEventSchema = WarehouseMovementEventSchema.extend({
   type: z.literal('ISSUE'),
   quantity: decimalInputSchema,
   unit: z.string().trim().min(1)
 });
 
-export const ReturnMovementEventSchema = BaseMovementEventSchema.extend({
+export const ReturnMovementEventSchema = WarehouseMovementEventSchema.extend({
   type: z.literal('RETURN'),
   quantity: decimalInputSchema,
   unit: z.string().trim().min(1),
@@ -115,7 +122,7 @@ export const ReturnMovementEventSchema = BaseMovementEventSchema.extend({
   expiresAt: utcTimestampSchema.nullable().optional()
 });
 
-export const AdjustmentMovementEventSchema = BaseMovementEventSchema.extend({
+export const AdjustmentMovementEventSchema = WarehouseMovementEventSchema.extend({
   type: z.literal('ADJUSTMENT'),
   quantityDelta: decimalInputSchema,
   unit: z.string().trim().min(1),
@@ -132,7 +139,7 @@ export const KitComponentSpecSchema = z.object({
   unit: z.string().trim().min(1)
 });
 
-export const KitBuildMovementEventSchema = BaseMovementEventSchema.extend({
+export const KitBuildMovementEventSchema = WarehouseMovementEventSchema.extend({
   type: z.literal('KIT_BUILD'),
   quantity: decimalInputSchema,
   unit: z.string().trim().min(1),
@@ -143,12 +150,22 @@ export const KitBuildMovementEventSchema = BaseMovementEventSchema.extend({
   expiresAt: utcTimestampSchema.nullable().optional()
 });
 
+// Strict, so a stray warehouseId (instead of from/toWarehouseId) is an error rather than ignored.
+export const TransferMovementEventSchema = BaseMovementEventSchema.extend({
+  type: z.literal('TRANSFER'),
+  fromWarehouseId: warehouseIdSchema.optional(),
+  toWarehouseId: warehouseIdSchema,
+  quantity: decimalInputSchema,
+  unit: z.string().trim().min(1)
+}).strict();
+
 export const MovementEventSchema = z.discriminatedUnion('type', [
   ReceiptMovementEventSchema,
   IssueMovementEventSchema,
   ReturnMovementEventSchema,
   AdjustmentMovementEventSchema,
-  KitBuildMovementEventSchema
+  KitBuildMovementEventSchema,
+  TransferMovementEventSchema
 ]);
 
 export const CalculateValuationRequestSchema = z.object({

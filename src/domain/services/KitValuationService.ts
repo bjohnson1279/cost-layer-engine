@@ -91,6 +91,7 @@ export class KitValuationService {
         const layerAllocation = this.allocator.allocate(currentLayers, compQty, policy, {
           tenantId: event.tenantId,
           sku: component.sku,
+          warehouseId: event.warehouseId,
           occurredAtUtc,
           timezone: event.timezone
         });
@@ -122,6 +123,7 @@ export class KitValuationService {
       layerId,
       tenantId: event.tenantId,
       sku: event.sku,
+      warehouseId: event.warehouseId,
       receivedAt: occurredAtUtc,
       timezone: event.timezone,
       originalQuantity: kitQuantity.baseValueString,

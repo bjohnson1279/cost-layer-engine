@@ -20,7 +20,7 @@ export type LayerAllocateFn = (
 ) => AllocationResult;
 
 /**
- * The active cost layers of one (tenant, SKU), kept in the policy's draw order with running
+ * The active cost layers of one (tenant, SKU, warehouse), kept in the policy's draw order with running
  * totals. An issue only touches the layers it draws from, so its cost does not grow with the
  * number of open layers (apart from an array splice).
  *
@@ -65,6 +65,30 @@ export class LayerBook {
     if (layer.isDepleted()) {
       throw new DomainInvariantError('INSERT_DEPLETED_LAYER', `Layer "${layer.layerId}" has no remaining quantity`);
     }
+    this.layers.splice(this.insertionIndex(layer), 0, layer);
+    this.layerIds.add(layer.layerId);
+    this.totalQuantity = this.totalQuantity.plus(layer.remainingQuantity.baseValue);
+    this.totalValue += layer.remainingValueMinorUnits;
+  }
+
+  /** Adds an arriving part of a layer to the part already active here, which has the same draw-order key. */
+  public merge(arriving: CostLayer): void {
+    // The draw order is total (it ends in layerId), so the match sits just before the insertion point.
+    const index = this.insertionIndex(arriving) - 1;
+    const held = this.layers[index];
+    if (held?.layerId !== arriving.layerId) {
+      throw new DomainInvariantError('LAYER_NOT_ACTIVE', `Layer "${arriving.layerId}" is not active`);
+    }
+    this.layers[index] = held.heldAt(
+      held.warehouseId,
+      held.remainingQuantity.add(arriving.remainingQuantity),
+      held.remainingValueMinorUnits + arriving.remainingValueMinorUnits
+    );
+    this.totalQuantity = this.totalQuantity.plus(arriving.remainingQuantity.baseValue);
+    this.totalValue += arriving.remainingValueMinorUnits;
+  }
+
+  private insertionIndex(layer: CostLayer): number {
     let lo = 0;
     let hi = this.layers.length;
     while (lo < hi) {
@@ -75,10 +99,7 @@ export class LayerBook {
         lo = mid + 1;
       }
     }
-    this.layers.splice(lo, 0, layer);
-    this.layerIds.add(layer.layerId);
-    this.totalQuantity = this.totalQuantity.plus(layer.remainingQuantity.baseValue);
-    this.totalValue += layer.remainingValueMinorUnits;
+    return lo;
   }
 
   /** Swaps in a new version of an active layer whose draw-order key is unchanged (e.g. a restock). */
@@ -103,7 +124,8 @@ export class LayerBook {
         context.sku,
         requested.baseValueString,
         this.totalQuantity.toFixed(),
-        requested.baseUnit
+        requested.baseUnit,
+        context.warehouseId
       );
     }
 
