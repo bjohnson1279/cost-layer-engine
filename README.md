@@ -8,6 +8,7 @@ A pure, deterministic, stateless TypeScript/Node.js cost-layer inventory valuati
 - **Data-driven valuation policies**: `FIFO`, `LIFO`, `FEFO` (expiry-aware), and `WEIGHTED_AVERAGE` dispatched via `POLICY_REGISTRY`.
 - **Safe monetary arithmetic**: Integer minor units (`minorUnits`) with `decimal.js` (`HALF_EVEN` / `HALF_UP`) and zero penny drift on full depletion.
 - **Full movement lifecycle**: `RECEIPT`, `ISSUE`, `RETURN` (`RETURN_TO_LAYER` vs `NEW_LAYER`), `ADJUSTMENT`, `KIT_BUILD` (component roll-up + assembly overhead), `TRANSFER` between warehouses, `LANDED_COST` (freight, duty, and other charges), and `WRITE_DOWN` to net realizable value.
+- **Period close**: Close a period with a roll-forward per SKU and warehouse, lock it, and open the next one from the close.
 - **Warehouses**: Optional `warehouseId` on movements and layers; each warehouse keeps its own layers, average cost, and ending balance.
 - **UoM normalization**: Exact decimal conversion factors per SKU.
 - **Multi-tenant SKU isolation**: Strict `(tenantId, sku, warehouseId)` partitioning.
@@ -127,6 +128,29 @@ Use `WRITE_DOWN` when stock is worth less than it cost. Give the net realizable 
 ```
 
 The loss is reported in `totals.totalWriteDownsMinorUnits`, separate from COGS. Values are never written back up. See section 10 of [ACCOUNTING_NOTES.md](./ACCOUNTING_NOTES.md).
+
+### Period close
+
+Add `period` to close a period. The ledger then has a `periodClose`; store it, and pass it back unchanged as `previousClose` to open the next period:
+
+```ts
+const january = calculateValuation({
+  policy,
+  openingLayers: [],
+  events: januaryEvents,
+  period: { periodId: '2026-01', closesAt: '2026-02-01T07:00:00Z' } // midnight in Denver
+});
+
+const february = calculateValuation({
+  policy,
+  openingLayers: [], // already in the close
+  previousClose: january.periodClose,
+  events: februaryEvents,
+  period: { periodId: '2026-02', closesAt: '2026-03-01T07:00:00Z' }
+});
+```
+
+`periodClose.rollForward` shows how each SKU and warehouse got from its opening value to its ending value. A movement dated before the previous close is rejected with `PERIOD_CLOSED`. The same fields work in the HTTP and MCP requests. See section 11 of [ACCOUNTING_NOTES.md](./ACCOUNTING_NOTES.md).
 
 ## HTTP API (`/api/v1`)
 

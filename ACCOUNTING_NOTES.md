@@ -39,7 +39,7 @@ All allocation policies are dispatched through a data-driven `POLICY_REGISTRY` r
 | `WRITE_DOWN` | `totalWriteDownsMinorUnits` | Value removed, **not** included in `totalCogsMinorUnits`. The field is omitted when nothing was written down. See section 10. |
 | Negative-balance settlement variance | `totalCogsMinorUnits` (or `totalAdjustmentsMinorUnits` when the settling movement is an `ADJUSTMENT`) | See section 6. |
 
-`totals` has no opening-value field; compute it from the `openingLayers` you supplied (sum of `remainingValueMinorUnits`).
+`totals` has no opening-value field; compute it from the `openingLayers` you supplied (sum of `remainingValueMinorUnits`), or close the period (section 11), whose totals include it.
 
 ## 3. Returns & Restocks
 
@@ -68,7 +68,7 @@ When `allowNegativeInventory: true`:
 - All on-hand layers are depleted by the active policy first. The remaining **shortfall** is issued at a provisional unit cost: the last cost depleted in the same movement, otherwise the SKU's last depleted cost, otherwise the cost of the last layer that entered the SKU. If the SKU has no cost history at all, the movement is rejected with `NEGATIVE_INVENTORY_NO_COST_BASIS`.
 - The shortfall appears as a depletion from the synthetic layer `NEGATIVE:<tenantId>:<sku>` (plus `:<warehouseId>` when there is one) and is carried as a negative balance. The SKU's ending `quantityOnHand` and `totalValueMinorUnits` are negative; its `layers` list is empty.
 - The next inflow for that SKU (`RECEIPT`, `RETURN`, positive `ADJUSTMENT`, `KIT_BUILD` of that SKU, or an arriving `TRANSFER`) settles the negative balance first, at the inflow layer's own cost. The difference between that actual cost and the provisional cost is a **variance**, reported in the settling line's `cogsMinorUnits` and in `totalCogsMinorUnits` (or net adjustments, for an `ADJUSTMENT`). Any units left over stay in the inflow layer. A `NEGATIVE_BALANCE_SETTLED` audit entry records the quantities and amounts.
-- Opening layers cannot express a negative balance; carry one forward by replaying the originating movements.
+- Opening layers cannot express a negative balance. Close the period (section 11) to carry one forward, or replay the originating movements.
 
 ## 7. Performance
 
@@ -91,7 +91,7 @@ Each SKU's active layers are kept in the policy's draw order with running quanti
 
 A `LANDED_COST` movement adds a charge such as freight, duty, or insurance to stock that was already received or transferred.
 
-- **Targets.** `{ eventId }` names an earlier `RECEIPT` or `TRANSFER` in the same run. `{ sku, layerId }` names a whole layer, which is how to reach an opening layer when an invoice arrives in a later period. A target must already exist when the charge is processed; events with the same timestamp are processed in input order. Otherwise the charge is rejected with `LANDED_COST_TARGET_NOT_FOUND`. A layer that sold out in an earlier period is not in `openingLayers`, so it cannot be targeted.
+- **Targets.** `{ eventId }` names an earlier `RECEIPT` or `TRANSFER` in the same run. `{ sku, layerId }` names a whole layer, which is how to reach an opening layer when an invoice arrives in a later period. A target must already exist when the charge is processed; events with the same timestamp are processed in input order. Otherwise the charge is rejected with `LANDED_COST_TARGET_NOT_FOUND`. A layer that sold out in an earlier period is not in `endingBalances`, so it can be targeted only when the period was opened from a `previousClose` (section 11).
 - **Splitting across targets.** By purchase value (`VALUE`, the default), by base quantity (`QUANTITY`, only when all targets share a base unit), or by a `weight` given on each target (`WEIGHT`; any measure works, such as kilograms or volume). Cents are split exactly. Within one transfer, every unit carries the same charge.
 - **On hand or gone.** Units still on hand take their share into inventory, in whichever warehouse holds them now. The share of units that were sold, scrapped, or used in a kit before the charge goes to COGS. It is not pushed into kits already built; target the kit's own layer for that.
 - **Transfers.** Only the units the transfer moved are charged, and they are followed through later transfers, so freight can target the first leg of a move through an `IN-TRANSIT` warehouse. Units of one layer are interchangeable: if a warehouse holds more of the layer than the transfer brought, sales are taken from each part in proportion. Units returned to the layer are not counted back into the transfer.
@@ -113,3 +113,18 @@ A `WRITE_DOWN` movement gives the net realizable value (NRV) of one base unit of
 - **Unit costs.** `unitCostMinorUnits` and `landedUnitCostMinorUnits` stay as they were, and the layer gains `writeDownUnitCostMinorUnits` (omitted when zero). The unit cost used by depletions, transfers, kits, and `RETURN_TO_LAYER` is purchase cost plus landed cost less the write-down. Pass the field back when ending layers open the next period.
 - **Only stock on hand.** Units already sold are not affected. Units returned to a warehouse that no longer holds, or never held, the written-down stock can come back at a higher cost, as can returns, adjustments, and negative inventory priced from the last known cost. Landed cost added later also raises the cost again. Book write-downs last in a period to catch these.
 - **Nothing on hand.** If the stock has sold out or is negative, the movement records zero. A SKU and warehouse that never held stock in the run is rejected with `WRITE_DOWN_STOCK_NOT_FOUND`, and a `layerId` that is not on hand there with `WRITE_DOWN_LAYER_NOT_ON_HAND`.
+
+## 11. Period Close
+
+Give `period: { periodId, closesAt }` to close a period. The ledger gains a `periodClose`, which reports the period and opens the next one when passed back as `previousClose`. The engine stores nothing: keep the close yourself.
+
+- **Boundaries.** `closesAt` is the first instant after the period, in UTC. For a month that ends at midnight local time, convert that midnight to UTC. A movement at or after `closesAt` belongs to the next period; giving it to this one is rejected with `EVENT_AFTER_PERIOD_END` rather than ignored.
+- **Closed means closed.** With a `previousClose`, a movement dated before it is rejected with `PERIOD_CLOSED`. Book a late movement with a date in the open period, or reopen the closed period by running it again with the late movement, then rerun every period after it. `diff` shows what a reopening changes. The lock depends on `previousClose` being passed.
+- **No effect on cost.** Periods closed one after another give the same line items and ending balances as one uninterrupted run over the same movements. To make that true, a close carries more than the open layers: sold-out layers, negative balances, and the last known costs used to price returns, adjustments, and negative inventory. `openingLayers` carries only the layers.
+- **Roll-forward.** `rollForward` has one row per `(tenantId, sku, warehouseId)`: opening value + receipts + returns + adjustments + transfers in - transfers out + kit components in - kit components out - COGS - write-downs = ending value. Kit rows show assembly overhead as receipts. Landed cost appears as receipts in the warehouse that holds the stock, and its expensed share as both receipts and COGS in the warehouse of the target. `totals` adds up the rows; transfers and kit components cancel out there.
+- **Late landed cost.** A freight bill for a receipt of a closed period can target the layer with `{ sku, layerId }`, sold out or not. The part of it for units sold in the closed period goes to COGS of the open one. A `TRANSFER` of a closed period cannot be targeted by `eventId`; accrue its freight before closing, or target the layer, which charges all of its units.
+- **Negative balances** may be open at the close. The variance falls in the period of the inflow that settles them.
+- **Write-downs.** Book them last, just before `closesAt`. A close does not check net realizable value.
+- **Chain and checks.** `closeId` is a SHA-256 of the close, and `previousCloseId` links it to the one before. A close edited afterwards is rejected with `PERIOD_CLOSE_ALTERED`. This catches accidents; it is not a signature, since anyone can compute a new hash.
+- **Consistency.** The method and currency must match the previous close (`PERIOD_METHOD_MISMATCH`, `CURRENCY_MISMATCH`). To change method deliberately, pass the closed layers as `openingLayers`; the first period under the new method then has no lock.
+- **Size.** A close takes roughly 350 bytes per layer, and sold-out layers add up over time. `period.keepSoldOutLayersSince` drops those received before that instant, unless a warehouse still holds part of the layer. A dropped layer can no longer take a return or landed cost, and its id is no longer protected against reuse. The HTTP server accepts bodies up to 1 MB (about 3,000 layers), and the MCP tools count these layers against their opening-layer limit.

@@ -348,6 +348,82 @@ export interface ValuationInput {
   readonly policy: ValuationPolicyConfigProps;
   readonly openingLayers: readonly CostLayerSnapshot[];
   readonly events: readonly MovementEvent[];
+  /** The close of the period before this one, used instead of `openingLayers`. */
+  readonly previousClose?: PeriodClose;
+  /** Set to close the period; the ledger then carries a `periodClose`. */
+  readonly period?: PeriodInput;
+}
+
+export interface PeriodInput {
+  readonly periodId: string;
+  /** First instant after the period (UTC). A movement at this instant belongs to the next period. */
+  readonly closesAt: string;
+  /**
+   * Leaves sold-out layers received before this instant out of the close, to keep it small.
+   * They can then no longer be the target of a return or a landed cost. Kept in full by default.
+   */
+  readonly keepSoldOutLayersSince?: string;
+}
+
+/** Value flows of a period. Opening + receipts + returns + adjustments = COGS + write-downs + ending. */
+export interface PeriodTotals {
+  readonly openingValueMinorUnits: number;
+  readonly receiptsMinorUnits: number;
+  readonly returnsMinorUnits: number;
+  readonly adjustmentsMinorUnits: number;
+  readonly cogsMinorUnits: number;
+  readonly writeDownsMinorUnits: number;
+  readonly endingValueMinorUnits: number;
+}
+
+/** The flows of one (tenant, SKU, warehouse), including value moved to or from other rows. */
+export interface PeriodRollForward extends PeriodTotals {
+  readonly tenantId: string;
+  readonly sku: string;
+  readonly warehouseId?: string;
+  readonly baseUnit: string;
+  readonly openingQuantity: string;
+  readonly transfersInMinorUnits: number;
+  readonly transfersOutMinorUnits: number;
+  /** Component cost that came into this SKU when it was built as a kit. */
+  readonly kitComponentsInMinorUnits: number;
+  /** Cost that left this SKU as a component of kits. */
+  readonly kitComponentsOutMinorUnits: number;
+  readonly endingQuantity: string;
+}
+
+/** Everything the next period needs to know about one (tenant, SKU, warehouse). */
+export interface PeriodBalance {
+  readonly tenantId: string;
+  readonly sku: string;
+  readonly warehouseId?: string;
+  readonly baseUnit: string;
+  readonly layers: readonly CostLayerSnapshot[];
+  /** Layers with nothing left, kept so that later returns and landed cost can target them. */
+  readonly soldOutLayers: readonly CostLayerSnapshot[];
+  readonly negativeBalance: { readonly quantity: string; readonly valueMinorUnits: number } | null;
+  /** Prices returns without a target layer. */
+  readonly lastIssuedUnitCostMinorUnits: number | null;
+  readonly lastInflowUnitCostMinorUnits: number | null;
+}
+
+/** The result of closing a period. Pass it back unchanged as `previousClose` to open the next one. */
+export interface PeriodClose {
+  readonly version: 1;
+  /** SHA-256 of the rest of the close. It detects changes; it is not a signature. */
+  readonly closeId: string;
+  readonly periodId: string;
+  /** End of the previous period, or null for the first close. */
+  readonly opensAt: string | null;
+  readonly closesAt: string;
+  readonly previousCloseId: string | null;
+  readonly method: ValuationMethod;
+  readonly currency: string;
+  readonly rollForward: readonly PeriodRollForward[];
+  readonly totals: PeriodTotals;
+  readonly balances: readonly PeriodBalance[];
+  /** Original receipts of layers split across warehouses, where `balances` alone cannot tell. */
+  readonly layerOrigins: readonly CostLayerSnapshot[];
 }
 
 export interface ValuationLedger {
@@ -359,6 +435,8 @@ export interface ValuationLedger {
   readonly endingBalances: readonly SkuEndingBalance[];
   readonly totals: ValuationTotals;
   readonly auditTrail: readonly AuditEntrySnapshot[];
+  /** Present when the input has a `period`. */
+  readonly periodClose?: PeriodClose;
 }
 
 export interface SkuValuationDiff {

@@ -39,6 +39,14 @@ export interface NegativeBalance {
   readonly valueMinorUnits: number;
 }
 
+/** Quantity and value on hand, less any negative balance. */
+export function bucketBalance(bucket: StockBucket): { readonly quantity: Decimal; readonly valueMinorUnits: number } {
+  return {
+    quantity: bucket.book.quantity.minus(bucket.negativeBalance?.quantity ?? 0),
+    valueMinorUnits: bucket.book.valueMinorUnits - (bucket.negativeBalance?.valueMinorUnits ?? 0)
+  };
+}
+
 /**
  * The units of one layer moved by one transfer, and where they are now. Units of a layer are
  * interchangeable, so when a warehouse holds more of the layer than the transfer brought, each

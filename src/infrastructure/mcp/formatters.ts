@@ -101,7 +101,8 @@ export function formatValuationLedgerResult(ledger: ValuationLedger): CallToolRe
     endingBalances: ledger.endingBalances,
     layerDeltas,
     policyDecisionDiff: null,
-    auditEntries: ledger.auditTrail as readonly AuditEntrySnapshot[]
+    auditEntries: ledger.auditTrail as readonly AuditEntrySnapshot[],
+    ...(ledger.periodClose ? { periodClose: ledger.periodClose } : {})
   };
 
   const summary =
@@ -109,7 +110,10 @@ export function formatValuationLedgerResult(ledger: ValuationLedger): CallToolRe
     `COGS=${ledger.totals.totalCogsMinorUnits} minor units, ` +
     (writeDowns === undefined ? '' : `WriteDowns=${writeDowns} minor units, `) +
     `EndingInventory=${ledger.totals.totalEndingValueMinorUnits} minor units, ` +
-    `LayerDeltas=${layerDeltas.length}, StatementId=${ledger.statementId.slice(0, 12)}.`;
+    `LayerDeltas=${layerDeltas.length}, StatementId=${ledger.statementId.slice(0, 12)}.` +
+    (ledger.periodClose
+      ? ` Closed period "${ledger.periodClose.periodId}", CloseId=${ledger.periodClose.closeId.slice(0, 12)}.`
+      : '');
 
   return {
     content: [{ type: 'text', text: summary }],

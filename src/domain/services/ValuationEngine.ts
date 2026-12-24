@@ -34,10 +34,12 @@ import { KitValuationService } from './KitValuationService.js';
 import { LandedCostService, type TargetableMovement } from './LandedCostService.js';
 import { LayerAllocator } from './LayerAllocator.js';
 import { LayerBook } from './LayerBook.js';
+import { PeriodCloseService } from './PeriodCloseService.js';
 import { WriteDownService } from './WriteDownService.js';
 import type { AllocationContext, AllocationResult } from './PolicyRegistry.js';
 import {
   addToCohort,
+  bucketBalance,
   drawFromCohorts,
   type SkuState,
   type StockBucket,
@@ -94,6 +96,7 @@ export class ValuationEngine {
   private readonly kitService: KitValuationService;
   private readonly landedCostService = new LandedCostService();
   private readonly writeDownService = new WriteDownService();
+  private readonly periodCloseService = new PeriodCloseService();
 
   constructor(
     allocator: LayerAllocator = new LayerAllocator(),
@@ -105,6 +108,8 @@ export class ValuationEngine {
 
   public calculate(input: ValuationInput): ValuationLedger {
     const policy = ValuationPolicyConfig.create(input.policy);
+    this.periodCloseService.validate(input, policy);
+    const { period, previousClose } = input;
     const buckets = new Map<string, StockBucket>();
     const skuStates = new Map<string, SkuState>();
     const auditTrail: AuditEntrySnapshot[] = [];
@@ -144,13 +149,8 @@ export class ValuationEngine {
       return created;
     };
 
-    // 1. Ingest opening snapshot layers
-    for (const snap of input.openingLayers) {
-      const layer = CostLayer.create(snap);
-      if (layer.currency !== policy.currency) {
-        throw new CurrencyMismatchError(policy.currency, layer.currency);
-      }
-      const bucket = getOrCreateBucket(layer.tenantId, layer.sku, layer.warehouseId, layer.baseUnit);
+    // 1. Ingest opening snapshot layers, or the previous close
+    const loadOpeningLayer = (bucket: StockBucket, layer: CostLayer): void => {
       this.registerOpeningLayer(bucket, layer);
       bucket.lastInflowUnitCostMinorUnits = layer.fullUnitCostMinorUnits;
       this.placeInflowLayer(bucket, layer);
@@ -165,12 +165,59 @@ export class ValuationEngine {
         layerId: layer.layerId,
         message: `Loaded opening layer "${layer.layerId}" with ${layer.remainingQuantityString} ${layer.baseUnit} @ ${layer.unitCost.minorUnits} ${layer.currency}`
       });
+    };
+
+    for (const snap of input.openingLayers) {
+      const layer = CostLayer.create(snap);
+      if (layer.currency !== policy.currency) {
+        throw new CurrencyMismatchError(policy.currency, layer.currency);
+      }
+      loadOpeningLayer(getOrCreateBucket(layer.tenantId, layer.sku, layer.warehouseId, layer.baseUnit), layer);
     }
+
+    if (previousClose) {
+      recordAnyAudit({
+        timestampUtc: previousClose.closesAt,
+        timezone: 'UTC',
+        eventId: null,
+        tenantId: null,
+        sku: null,
+        action: 'PERIOD_OPENED',
+        layerId: null,
+        message: `Opened from the close of period "${previousClose.periodId}" with inventory of ${previousClose.totals.endingValueMinorUnits} ${policy.currency}`,
+        details: { previousCloseId: previousClose.closeId }
+      });
+      for (const balance of previousClose.balances) {
+        const bucket = getOrCreateBucket(
+          balance.tenantId, balance.sku, normalizeWarehouseId(balance.warehouseId), balance.baseUnit
+        );
+        for (const snap of balance.layers) {
+          loadOpeningLayer(bucket, CostLayer.create(snap));
+        }
+        for (const snap of balance.soldOutLayers) {
+          const layer = CostLayer.create(snap);
+          this.registerOpeningLayer(bucket, layer);
+          this.placeInflowLayer(bucket, layer);
+        }
+        bucket.negativeBalance = balance.negativeBalance && {
+          quantity: new Decimal(balance.negativeBalance.quantity),
+          valueMinorUnits: balance.negativeBalance.valueMinorUnits
+        };
+        bucket.lastDepletedUnitCostMinorUnits = balance.lastIssuedUnitCostMinorUnits;
+        bucket.lastInflowUnitCostMinorUnits = balance.lastInflowUnitCostMinorUnits;
+      }
+      for (const snap of previousClose.layerOrigins) {
+        const origin = CostLayer.create(snap);
+        skuStates.get(bucketKey(origin.tenantId, origin.sku, null))!.knownLayers.set(origin.layerId, origin);
+      }
+    }
+    const openingBalances = new Map([...buckets.values()].map((b) => [b, bucketBalance(b)] as const));
 
     // 2. Validate & deterministically order movement events chronologically
     const indexedEvents = input.events.map((event, index) => {
       const occurredAtUtc = assertValidUtcTimestamp(event.occurredAt, `events[${index}].occurredAt`);
       const timezone = assertValidIanaTimezone(event.timezone, `events[${index}].timezone`);
+      this.periodCloseService.assertInPeriod(event.eventId, occurredAtUtc, input);
       return { event, occurredAtUtc, timezone, index };
     });
 
@@ -370,9 +417,7 @@ export class ValuationEngine {
     let totalEndingValueMinorUnits = 0;
 
     for (const bucket of sortedBuckets) {
-      const qtyOnHand = bucket.book.quantity.minus(bucket.negativeBalance?.quantity ?? 0);
-      const valueMinorUnits =
-        bucket.book.valueMinorUnits - (bucket.negativeBalance?.valueMinorUnits ?? 0);
+      const { quantity: qtyOnHand, valueMinorUnits } = bucketBalance(bucket);
       totalEndingValueMinorUnits += valueMinorUnits;
 
       const weightedAvg = qtyOnHand.isZero()
@@ -410,7 +455,9 @@ export class ValuationEngine {
       sha256Hex({
         policy: policy.toSnapshot(),
         openingLayers: input.openingLayers,
-        events: input.events
+        events: input.events,
+        period,
+        previousCloseId: previousClose?.closeId
       });
 
     const statementId = sha256Hex({
@@ -421,6 +468,30 @@ export class ValuationEngine {
       totals
     });
 
+    const periodClose = period && this.periodCloseService.close({
+      period,
+      previousClose,
+      policy,
+      buckets: sortedBuckets,
+      skuStates: skuStates.values(),
+      openingBalances,
+      lineItems,
+      findBucket: (tenantId, sku, warehouseId) => buckets.get(bucketKey(tenantId, sku, warehouseId))
+    });
+    if (periodClose) {
+      recordAnyAudit({
+        timestampUtc: periodClose.closesAt,
+        timezone: 'UTC',
+        eventId: null,
+        tenantId: null,
+        sku: null,
+        action: 'PERIOD_CLOSED',
+        layerId: null,
+        message: `Closed period "${periodClose.periodId}" with inventory of ${periodClose.totals.endingValueMinorUnits} ${policy.currency}`,
+        details: { closeId: periodClose.closeId, previousCloseId: periodClose.previousCloseId }
+      });
+    }
+
     return {
       statementId,
       correlationId,
@@ -429,7 +500,8 @@ export class ValuationEngine {
       lineItems,
       endingBalances,
       totals,
-      auditTrail
+      auditTrail,
+      ...(periodClose ? { periodClose } : {})
     };
   }
 
