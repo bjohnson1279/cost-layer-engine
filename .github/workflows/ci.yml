@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   ci:
-    uses: bjohnson1279/ci-workflows/.github/workflows/node-ci.yml@feat/redis-dynamodb-checks
+    uses: bjohnson1279/ci-workflows/.github/workflows/node-ci.yml@v1
     with:
       # The entry points that package.json and the README refer to.
       check-command: |
