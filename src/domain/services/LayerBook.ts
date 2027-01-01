@@ -140,7 +140,7 @@ export class LayerBook {
    * layer. Discrete layers are tested one by one; under weighted average the pool is tested.
    */
   public writeDown(unitValueMinorUnits: number, layerId?: string): WriteDownResult {
-    const valueOf = (quantity: Decimal): number =>
+    const valueAtUnitPrice = (quantity: Decimal): number =>
       Money.roundDecimalToMinorUnits(quantity.mul(unitValueMinorUnits), this.policy.roundingMode);
     const tested = this.layers.flatMap((layer, index) =>
       layerId === undefined || layer.layerId === layerId ? [{ layer, index, quantity: layer.remainingQuantity.baseValue }] : []
@@ -154,7 +154,7 @@ export class LayerBook {
       const pooledValue = (units: Decimal): Decimal =>
         units.isZero() ? units : units.mul(this.totalValue).div(this.totalQuantity);
       carryingValueMinorUnits = Money.roundDecimalToMinorUnits(pooledValue(quantity), this.policy.roundingMode);
-      let excess = carryingValueMinorUnits - valueOf(quantity);
+      let excess = carryingValueMinorUnits - valueAtUnitPrice(quantity);
       if (layerId !== undefined && tested[0]) {
         // The rest of the pool keeps the average above a layer's own value. Going by the layer's
         // own unit cost as well keeps a repeated write-down from being taken twice.
@@ -164,7 +164,7 @@ export class LayerBook {
       losses = excess > 0 ? distributeMinorUnits(excess, tested.map((t) => t.quantity)) : [];
     } else {
       carryingValueMinorUnits = tested.reduce((sum, t) => sum + t.layer.remainingValueMinorUnits, 0);
-      losses = tested.map((t) => Math.max(0, t.layer.remainingValueMinorUnits - valueOf(t.quantity)));
+      losses = tested.map((t) => Math.max(0, t.layer.remainingValueMinorUnits - valueAtUnitPrice(t.quantity)));
     }
 
     const writeDownMinorUnits = losses.reduce((sum, l) => sum + l, 0);

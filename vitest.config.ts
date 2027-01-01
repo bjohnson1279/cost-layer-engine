@@ -10,6 +10,11 @@ export default defineConfig({
       forks: {
         singleFork: false
       }
-    }
+    },
+    coverage: {
+      provider: 'v8',
+      include: ['src/**/*.ts'],
+      reporter: ['text'],
+    },
   }
 });
